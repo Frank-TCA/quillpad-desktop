@@ -1387,29 +1387,158 @@ async function sectionLooseEmphasis() {
 }
 
 /* ================================================ 第 7 项 · 启动参数与文件关联 */
+
+/** 我方 ProgID（与 installer.nsh / desktop/main.cjs / src/core/associations.js 一致）。 */
+const ASSOC_PROGID = 'QuillPad.TextFile';
+
+/**
+ * 18 个「永不接管」的扩展名 —— **硬编码，不从被测代码推导**。
+ * 漂移时本测试要能独立抓住，所以不 import associations.js。
+ */
+const OPENWITH_ONLY = [
+  '.js', '.mjs', '.cjs', '.ts', '.html', '.htm',
+  '.py', '.php', '.rb', '.lua',
+  '.sh', '.bash', '.zsh', '.bat', '.cmd', '.ps1',
+  '.svg', '.csv',
+];
+
+/** 32 个「可设为默认」的扩展名（同样硬编码）。 */
+const DEFAULTABLE = [
+  '.md', '.markdown', '.txt', '.log',
+  '.jsx', '.tsx', '.css', '.scss', '.less', '.vue',
+  '.java', '.c', '.h', '.cpp', '.hpp', '.cs',
+  '.go', '.rs', '.sql',
+  '.json', '.jsonc', '.xml', '.yml', '.yaml', '.toml',
+  '.ini', '.cfg', '.conf', '.properties', '.env',
+  '.tex', '.rst',
+];
+
+/** 全部 50 个支持关联的扩展名。 */
+const ALL_EXTS = [...DEFAULTABLE, ...OPENWITH_ONLY];
+
+/** 四个「双击即执行」类型必须回到的原生 ProgID。 */
+const NATIVE_PROGID = {
+  '.cmd': 'cmdfile',
+  '.bat': 'batfile',
+  '.js': 'JSFile',
+  '.sh': 'sh_auto_file',
+};
+
+/** 要看动词区的原生 ProgID。 */
+const WATCHED_PROGIDS = ['cmdfile', 'batfile', 'JSFile', 'sh_auto_file'];
+
 /**
  * 读文件关联相关注册表项（reg.exe 在本机安全策略里被禁，走 PowerShell）。
- * @return {{md?: string, txt?: string, capabilities?: boolean, registeredApp?: boolean}}
+ *
+ * 走 `-EncodedCommand`（UTF-16LE base64）而不是 `-Command`：脚本里既有单引号又有
+ * 反斜杠，命令行转义容易坏；desktop/main.cjs 与 scripts/assoc-guard.mjs 用的是同一
+ * 条通道。全程 `OpenSubKey(..., $false)` —— **只读**。
+ *
+ * `hkcrDef` 读的是 HKEY_CLASSES_ROOT 合并视图（HKCU 覆盖 HKLM），也就是 Explorer
+ * 双击真正会用的那个值；`hkcuDef` / `hklmDef` 单独给出，便于定位是谁遮蔽了谁。
+ *
+ * @return {{exts?: Record<string, object>, progids?: Record<string, object>,
+ *           capabilities?: boolean, capabilitiesFileAssocCount?: number,
+ *           registeredApp?: boolean, registeredAppValue?: string}}
  */
 function readAssocRegistry() {
+  const psList = (arr) => arr.map((s) => `'${s}'`).join(',');
   const ps = `
 $ErrorActionPreference = 'SilentlyContinue'
-function Def([string]$k) {
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$progId = '${ASSOC_PROGID}'
+$cu = [Microsoft.Win32.Registry]::CurrentUser
+$lm = [Microsoft.Win32.Registry]::LocalMachine
+$cr = [Microsoft.Win32.Registry]::ClassesRoot
+
+# GetValue('') returns $null for BOTH "value missing" and "value is empty string",
+# so the value-name list is the only way to tell the two apart.
+function Read-Def($root, [string]$sub) {
+  $o = @{ keyExists = $false; defExists = $false; def = '' }
+  $rk = $root.OpenSubKey($sub, $false)
+  if ($rk -eq $null) { return $o }
+  $o.keyExists = $true
+  if (@($rk.GetValueNames()) -contains '') { $o.defExists = $true; $o.def = [string]$rk.GetValue('') }
+  $rk.Close()
+  return $o
+}
+function Test-Key($root, [string]$sub) {
+  $rk = $root.OpenSubKey($sub, $false)
+  if ($rk -eq $null) { return $false }
+  $rk.Close()
+  return $true
+}
+function Read-Str($root, [string]$sub, [string]$name) {
+  $rk = $root.OpenSubKey($sub, $false)
+  if ($rk -eq $null) { return '' }
   $v = ''
-  if (Test-Path $k) { $v = [string](Get-Item -LiteralPath $k).GetValue('') }
+  if (@($rk.GetValueNames()) -contains $name) { $v = [string]$rk.GetValue($name) }
+  $rk.Close()
   return $v
 }
-@{ md = (Def 'HKCU:\\Software\\Classes\\.md')
-   txt = (Def 'HKCU:\\Software\\Classes\\.txt')
-   capabilities = [bool](Test-Path 'HKCU:\\Software\\QuillPad\\Capabilities')
-   registeredApp = [bool]((Get-Item 'HKCU:\\Software\\RegisteredApplications').GetValue('QuillPad')) } |
-  ConvertTo-Json -Compress
+function Has-ValueName($root, [string]$sub, [string]$name) {
+  $rk = $root.OpenSubKey($sub, $false)
+  if ($rk -eq $null) { return $false }
+  $has = (@($rk.GetValueNames()) -contains $name)
+  $rk.Close()
+  return $has
+}
+
+$exts = @{}
+foreach ($e in @(${psList(ALL_EXTS)})) {
+  $cuDef = Read-Def $cu ('Software\\Classes\\' + $e)
+  $lmDef = Read-Def $lm ('Software\\Classes\\' + $e)
+  $crDef = Read-Def $cr $e
+  $fe = 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\' + $e
+  $exts[$e] = [pscustomobject]@{
+    hkcuDef = $cuDef.def
+    hkcuDefExists = [bool]$cuDef.defExists
+    hklmDef = $lmDef.def
+    hklmDefExists = [bool]$lmDef.defExists
+    hkcrDef = $crDef.def
+    hkcrDefExists = [bool]$crDef.defExists
+    openWithProgidsHasQp = [bool](Has-ValueName $cu ('Software\\Classes\\' + $e + '\\OpenWithProgids') $progId)
+    userChoiceExists = [bool](Test-Key $cu ($fe + '\\UserChoice'))
+    userChoiceProgId = (Read-Str $cu ($fe + '\\UserChoice') 'ProgId')
+    userChoiceLatestExists = [bool](Test-Key $cu ($fe + '\\UserChoiceLatest'))
+  }
+}
+
+$progids = @{}
+foreach ($p in @(${psList(WATCHED_PROGIDS)})) {
+  $progids[$p] = [pscustomobject]@{
+    hkcrDef = (Read-Def $cr $p).def
+    openCommand = (Read-Def $cr ($p + '\\shell\\open\\command')).def
+    runasExists = [bool](Test-Key $cr ($p + '\\shell\\runas'))
+    runasCommand = (Read-Def $cr ($p + '\\shell\\runas\\command')).def
+  }
+}
+
+$capCount = 0
+$capKey = $cu.OpenSubKey('Software\\QuillPad\\Capabilities\\FileAssociations', $false)
+if ($capKey -ne $null) { $capCount = @($capKey.GetValueNames()).Count; $capKey.Close() }
+
+$regApp = Read-Str $cu 'Software\\RegisteredApplications' 'QuillPad'
+
+@{
+  exts = $exts
+  progids = $progids
+  capabilities = [bool](Test-Key $cu 'Software\\QuillPad\\Capabilities')
+  capabilitiesFileAssocCount = $capCount
+  registeredApp = [bool]($regApp -ne '')
+  registeredAppValue = $regApp
+} | ConvertTo-Json -Compress -Depth 6
 `;
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 30000,
-  });
+  const psExe = path.join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe',
+  );
+  const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+  const r = spawnSync(
+    psExe,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    { encoding: 'utf8', windowsHide: true, timeout: 60000, maxBuffer: 16 * 1024 * 1024 },
+  );
   try {
     return JSON.parse(String(r.stdout || '').trim() || '{}');
   } catch {
@@ -1417,17 +1546,57 @@ function Def([string]$k) {
   }
 }
 
+/**
+ * 装前快照（`node scripts/assoc-guard.mjs --dump --out <path>` 的产物）。
+ *
+ * 「UserChoice 零改动」只能靠装前 / 装后对比来验 —— 装机冒烟跑在安装**之后**，
+ * 单看装后状态无法区分「没动过」与「动过又改回来了」。
+ * 路径可用环境变量 `QP_ASSOC_BEFORE` 覆盖；缺省读系统临时目录。
+ *
+ * @return {object|null}
+ */
+function loadPreInstallSnapshot() {
+  const p = process.env.QP_ASSOC_BEFORE || path.join(os.tmpdir(), 'qp-assoc-preinstall.json');
+  try {
+    if (!existsSync(p)) return null;
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    return j && j.exts ? j : null;
+  } catch {
+    return null;
+  }
+}
+
 async function sectionAssociations() {
   console.log('── 第 7 项 · 启动参数与文件关联');
 
-  // ---- 7.1–7.3 安装器写下的默认关联 ----
   const reg = readAssocRegistry();
-  check('7.1 .md 默认程序是 QuillPad', reg.md === 'QuillPad.TextFile', reg.md || '(空)');
-  check('7.2 .txt 默认程序是 QuillPad', reg.txt === 'QuillPad.TextFile', reg.txt || '(空)');
+  const exts = reg.exts || {};
+  const progids = reg.progids || {};
+  const rowOf = (e) => exts[e] || {};
+
+  // ---- 7.1–7.2 静默安装不接管任何默认关联 ----
+  // customInit 里 `${If} ${Silent}` 把四组全部置 0，装机冒烟走的正是 /S，
+  // 所以装完 .md / .txt 的 HKCU 默认值**不应该是** QuillPad.TextFile。
+  // （旧语义断言「默认程序是 QuillPad」已作废 —— 那会强制接管，与 v1.0.7 的
+  //   「静默安装不接管」相悖。）
+  const mdDef = rowOf('.md').hkcuDef || '';
+  const txtDef = rowOf('.txt').hkcuDef || '';
+  check(
+    '7.1 .md 未被 QuillPad 接管（静默安装不接管默认关联）',
+    mdDef !== ASSOC_PROGID,
+    `HKCU 默认值=${mdDef || '(空)'} · HKCR 生效值=${rowOf('.md').hkcrDef || '(空)'}`,
+  );
+  check(
+    '7.2 .txt 未被 QuillPad 接管（静默安装不接管默认关联）',
+    txtDef !== ASSOC_PROGID,
+    `HKCU 默认值=${txtDef || '(空)'} · HKCR 生效值=${rowOf('.txt').hkcrDef || '(空)'}`,
+  );
+
+  // ---- 7.3 能力注册 ----
   check(
     '7.3 能力注册存在（设置→默认应用里能看到）',
     reg.capabilities === true && reg.registeredApp === true,
-    JSON.stringify(reg).slice(0, 140),
+    `capabilities=${reg.capabilities} registeredApp=${reg.registeredApp} value=${reg.registeredAppValue || '(空)'}`,
   );
 
   // ---- 7.4 应用内 IPC 读得到同样的状态 ----
@@ -1492,6 +1661,92 @@ async function sectionAssociations() {
     }, tmpFile)
     .catch(() => {});
   rmSync(tmpDir, { recursive: true, force: true });
+
+  // ---- 7.8 18 个 openwith-only 一个都不许被接管（本次修复的核心回归）----
+  const takenOver = OPENWITH_ONLY.filter((e) => rowOf(e).hkcrDef === ASSOC_PROGID);
+  check(
+    '7.8 18 个 openwith-only 一个都没被接管（HKCR 生效默认值）',
+    takenOver.length === 0,
+    takenOver.length
+      ? `!!! 被接管 ${takenOver.length} 个: ${takenOver.join(' ')}`
+      : `18/18 均未接管（HKCU 侧有值的: ${OPENWITH_ONLY.filter((e) => rowOf(e).hkcuDefExists).join(' ') || '无'}）`,
+  );
+
+  // ---- 7.9 四个执行类扩展名回到原生 ProgID ----
+  const nativeBad = Object.entries(NATIVE_PROGID).filter(([e, p]) => rowOf(e).hkcrDef !== p);
+  check(
+    '7.9 .cmd/.bat/.js/.sh 的 HKCR 生效默认值回到原生 ProgID',
+    nativeBad.length === 0,
+    nativeBad.length
+      ? `!!! ${nativeBad.map(([e, p]) => `${e}: ${rowOf(e).hkcrDef || '(空)'} ≠ ${p}`).join(' | ')}`
+      : Object.entries(NATIVE_PROGID).map(([e, p]) => `${e}=${rowOf(e).hkcrDef}`).join(' '),
+  );
+
+  // ---- 7.10–7.11 执行链完好 ----
+  const cmdOpen = (progids.cmdfile || {}).openCommand || '';
+  check(
+    '7.10 cmdfile\\shell\\open\\command 仍含 "%1"（双击恢复执行）',
+    /"%1"/.test(cmdOpen),
+    cmdOpen || '(空)',
+  );
+  const cmdRunas = progids.cmdfile || {};
+  check(
+    '7.11 cmdfile\\shell\\runas 键存在（「以管理员身份运行」回来）',
+    cmdRunas.runasExists === true,
+    `runasExists=${cmdRunas.runasExists} runasCommand=${cmdRunas.runasCommand || '(空)'}`,
+  );
+
+  // ---- 7.12 「打开方式」候选：50 个扩展名都在 ----
+  const missingOwp = ALL_EXTS.filter((e) => rowOf(e).openWithProgidsHasQp !== true);
+  check(
+    '7.12 50 个扩展名都在「打开方式」列表里（OpenWithProgids 含 QuillPad）',
+    missingOwp.length === 0,
+    missingOwp.length ? `!!! 缺 ${missingOwp.length} 个: ${missingOwp.join(' ')}` : `50/50`,
+  );
+
+  // ---- 7.13 能力清单登记了全部 50 个 ----
+  check(
+    '7.13 Capabilities\\FileAssociations 登记了全部 50 个扩展名',
+    reg.capabilitiesFileAssocCount === ALL_EXTS.length,
+    `${reg.capabilitiesFileAssocCount}/${ALL_EXTS.length}`,
+  );
+
+  // ---- 7.14–7.15 UserChoice 零改动 ----
+  // 我们永不写 / 永不删 UserChoice（除「指向我们自己且用户主动取消关联」这一条
+  // 显式路径）。装机冒烟不做任何取消动作，所以装完不该有 UserChoice 指向我们。
+  const ucOurs = ALL_EXTS.filter((e) => rowOf(e).userChoiceProgId === ASSOC_PROGID);
+  check(
+    '7.14 没有任何 UserChoice 指向 QuillPad（我们永不写 UserChoice）',
+    ucOurs.length === 0,
+    ucOurs.length ? `!!! ${ucOurs.join(' ')}` : `有 UserChoice 的: ${ALL_EXTS.filter((e) => rowOf(e).userChoiceExists).map((e) => `${e}=${rowOf(e).userChoiceProgId}`).join(' ') || '(无)'}`,
+  );
+
+  const before = loadPreInstallSnapshot();
+  if (before) {
+    const changed = ALL_EXTS.filter((e) => {
+      const b = (before.exts || {})[e];
+      const a = rowOf(e);
+      if (!b || !a) return true;
+      return (
+        String(b.userChoiceProgId || '') !== String(a.userChoiceProgId || '') ||
+        Boolean(b.userChoiceExists) !== Boolean(a.userChoiceExists) ||
+        Boolean(b.userChoiceLatestExists) !== Boolean(a.userChoiceLatestExists)
+      );
+    });
+    check(
+      '7.15 UserChoice / UserChoiceLatest 与装前快照零差异',
+      changed.length === 0,
+      changed.length
+        ? `!!! 变了 ${changed.length} 个: ${changed.join(' ')}`
+        : `50/50 零差异（快照 takenAt=${(before.meta && before.meta.takenAt) || '?'}）`,
+    );
+  } else {
+    console.log(
+      '  （跳过 7.15：没找到装前快照。装机前先跑 ' +
+        '`node scripts/assoc-guard.mjs --dump --out %TEMP%\\qp-assoc-preinstall.json`，' +
+        '或用环境变量 QP_ASSOC_BEFORE 指定路径）',
+    );
+  }
 }
 
 for (const [tag, fn] of [

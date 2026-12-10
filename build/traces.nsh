@@ -606,6 +606,64 @@
   !insertmacro QP_EACH_EXT QP_DROP_EXT
 !macroend
 
+; 「打开方式」MRU 槽位的**全量**清扫（覆盖清单外的扩展名）。
+;
+; 为什么 QP_SWEEP_ASSOC 不够：QP_DROP_EXT 只按 QP_EACH_EXT 那 50 个扩展名清
+; OpenWithList。但用户完全可能用「打开方式 → 选择其他应用」拿 QuillPad 开过清单
+; **之外**的类型（比如 .srt），Windows 会自己在
+;   HKCU\...\Explorer\FileExts\.srt\OpenWithList
+; 里写下一个指向 QuillPad.exe 的槽位（值名 a/b/c，值数据是 exe 名）。卸载后 exe
+; 已经不存在，这条失效项会一直挂在右键「打开方式」里 —— v1.0.6 实测残留正是它。
+; 清单是「我们注册过什么」，而 MRU 是「用户实际用过什么」，后者没有上限，所以这里
+; 不看清单，直接枚举 FileExts 下的**全部**子键逐个清。
+;
+; 边界（硬约束，别越界）：
+;   · 只碰 <ext>\OpenWithList，**绝不**删 FileExts\<ext> 本身；
+;   · **绝不**碰 UserChoice / UserChoiceLatest —— 用户显式选择，删了无法重建；
+;   · delete 模式下 OpenWithList 被清空时用 DeleteRegKey /ifempty 收掉空键
+;     （与 QP_DROP_EXT 里 OpenWithProgids 的做法一致）。还留着别的程序槽位时
+;     /ifempty 不会动它。
+;
+; 扫描模式（$QpMode != "delete"）只计数 + 写日志，由 QP_PURGE_VALS_BY_DATA 自己
+; 按 $QpMode 分支 —— 独立卸载器的 /SCAN 因此能报出这类清单外残留。
+;
+; 临时变量（必须避开内层宏占用的那一批）：
+;   $QpD    = 外层子键游标，兼作「已枚举数量」上限（外层从不删 FileExts 子键，
+;             游标单调递增，所以不需要像 QP_SWEEP_UNINST_ROOT 那样回退）
+;   $QpData = 枚举到的子键名
+; 内层 QP_PURGE_VALS_BY_DATA 占用 $QpIdx / $QpName / $QpA / $QpPos / $QpCount，
+; QP_STRSTR 再占用 $QpHay / $QpNLen / $QpS / $QpB / $QpC —— 外层一个都不能用。
+; 这两个变量内层一个都不碰，可以安全跨内层调用存活；也**不新增 Var 声明**
+; （新变量在 BUILD_UNINSTALLER 那一趟会因「未引用」被 electron-builder 的 -WX
+; 变成编译错误，所以复用已声明的 $QpD / $QpData）。
+;
+; 兜底：ClearErrors + ${Errors} 与空名双重终止，外加 $QpD > 2000 上限。
+!macro QP_SWEEP_OPENWITH_MRU
+  !insertmacro QP_LOGLINE "    打开方式 MRU：枚举 FileExts 下全部扩展名（含清单外）"
+  StrCpy $QpD 0
+  ${Do}
+    ClearErrors
+    EnumRegKey $QpData HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts" $QpD
+    ${If} ${Errors}
+      ${Break}
+    ${EndIf}
+    ${If} $QpData == ""
+      ${Break}
+    ${EndIf}
+    IntOp $QpD $QpD + 1
+
+    !insertmacro QP_PURGE_VALS_BY_DATA HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$QpData\OpenWithList" "quillpad"
+
+    ${If} $QpMode == "delete"
+      DeleteRegKey /ifempty HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$QpData\OpenWithList"
+    ${EndIf}
+
+    ${If} $QpD > 2000
+      ${Break}
+    ${EndIf}
+  ${Loop}
+!macroend
+
 ; ------------------------------------------------------------------ 总闸
 ; 调用方只需：设 $QpMode → 调 QP_SWEEP_ALL。幂等，可先 scan 再 delete。
 ;
@@ -619,6 +677,7 @@
   !insertmacro QP_SWEEP_SHORTCUTS
   !insertmacro QP_SWEEP_EMPTY_DIRS
   !insertmacro QP_SWEEP_ASSOC
+  !insertmacro QP_SWEEP_OPENWITH_MRU
   !insertmacro QP_SWEEP_REG_MAIN
   !insertmacro QP_SWEEP_UNINST_ALL
 !macroend

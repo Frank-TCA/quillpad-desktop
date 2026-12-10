@@ -1047,7 +1047,16 @@ if (VERIFY_CLEAN) {
   }
 
   const scan = runScan();
-  const hasTraces = (reg && reg.uninstKeys > 0) || installedDirs.length > 0 || (reg && reg.progId);
+  // 「有痕迹」的口径必须与扫描器自己的判定对齐。openWithList 也算：
+  // 清单**外**扩展名（如 .srt）的「打开方式」MRU 里可能留着指向已删除 exe 的
+  // 槽位 —— 这类残留不体现在 uninstKeys / installedDirs / progId 任何一项上，
+  // 但扫描器（QP_SWEEP_OPENWITH_MRU）看得见，会如实返回 exit=1。
+  // 早先把这一项漏在外面，会让「本机已卸载但仍有 MRU 残留」被误判成「应当干净」。
+  const hasTraces =
+    (reg && reg.uninstKeys > 0) ||
+    installedDirs.length > 0 ||
+    (reg && reg.progId) ||
+    (reg && reg.openWithList > 0);
   check(
     hasTraces ? '有安装时扫描返回「发现痕迹」(exit=1)' : '无安装时扫描返回「干净」(exit=0)',
     hasTraces ? scan.status === 1 : scan.status === 0,

@@ -350,6 +350,11 @@
   ; Software\QuillPad，QP_DROP_EXT 要读它下面的 AssocBackup 才能把默认关联
   ; 还原成接管之前的样子。顺序反了备份就没了。
   !insertmacro QP_SWEEP_ASSOC
+  ; 清单**外**扩展名的「打开方式」MRU 残留。QP_SWEEP_ASSOC 只覆盖 QP_EACH_EXT
+  ; 那 50 个，但用户用「打开方式 → 选择其他应用」开过别的类型（如 .srt）时，
+  ; Windows 会自己在 FileExts\<ext>\OpenWithList 留下指向 QuillPad.exe 的槽位，
+  ; 卸载后变成永久失效项。必须与 QP_SWEEP_ASSOC 成对出现，顺序也保持一致。
+  !insertmacro QP_SWEEP_OPENWITH_MRU
   !insertmacro QP_SWEEP_REG_MAIN
 
   ; ---- 用户数据 / 缓存 / 崩溃转储 / 快捷方式 ----
