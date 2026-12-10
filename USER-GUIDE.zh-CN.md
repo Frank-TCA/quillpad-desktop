@@ -63,26 +63,74 @@
 
 安装时会注册 `QuillPad.TextFile` ProgID、App Paths、50 个文本与代码扩展名的 `OpenWithProgids`，以及所有文件的右键菜单「用 QuillPad 打开(&Q)」。
 
-**「文件关联」是安装流程里的一页**（选完安装目录后的那一步），四组勾选、默认全选：
+**「文件关联」是安装流程里的一页**（选完安装目录后的那一步）。**Markdown 与纯文本两组默认勾选，代码与配置两组默认不勾选**（想接管时自己在页面上勾）；**静默安装 `/S` 一律不接管任何默认关联**，只登记「打开方式」候选与能力清单。
 
-| 分组 | 扩展名 |
-| --- | --- |
-| Markdown 文档 | `.md`、`.markdown` |
-| 纯文本与日志 | `.txt`、`.log` |
-| 代码文件（31） | `.js` `.mjs` `.cjs` `.jsx` `.ts` `.tsx` `.html` `.htm` `.css` `.scss` `.less` `.vue` `.py` `.java` `.c` `.h` `.cpp` `.hpp` `.cs` `.go` `.rs` `.php` `.rb` `.lua` `.sh` `.bash` `.zsh` `.bat` `.cmd` `.ps1` `.sql` |
-| 配置与数据（15） | `.json` `.jsonc` `.xml` `.svg` `.yml` `.yaml` `.toml` `.ini` `.cfg` `.conf` `.properties` `.env` `.csv` `.tex` `.rst` |
+| 分组 | 可设为默认（勾选后双击用 QuillPad 打开） | 仅「打开方式」（永不接管默认程序） |
+| --- | --- | --- |
+| Markdown 文档 | `.md` `.markdown` | — |
+| 纯文本与日志 | `.txt` `.log` | — |
+| 代码文件 | `.jsx` `.tsx` `.css` `.scss` `.less` `.vue` `.java` `.c` `.h` `.cpp` `.hpp` `.cs` `.go` `.rs` `.sql` | `.js` `.mjs` `.cjs` `.ts` `.html` `.htm` `.py` `.php` `.rb` `.lua` `.sh` `.bash` `.zsh` `.bat` `.cmd` `.ps1` |
+| 配置与数据 | `.json` `.jsonc` `.xml` `.yml` `.yaml` `.toml` `.ini` `.cfg` `.conf` `.properties` `.env` `.tex` `.rst` | `.svg` `.csv` |
 
-勾选的分组会**真正设为默认打开方式**，双击文件就用 QuillPad 打开。实现上要做两件事：把 `HKCU\Software\Classes\.ext` 的默认值写成 `QuillPad.TextFile`，并删掉 Windows 的 `UserChoice` 记录 —— 后者自 Windows 8 起优先于前者，且带哈希校验，程序改不了、只能整键删除，删掉后系统才回落到默认值。所以**你之前手动指定过的默认程序会被按勾选覆盖**；不想要的分组在安装时取消勾选即可。
+**这 18 个类型永远只进「打开方式」列表，QuillPad 不会把它们的默认程序改成自己**，因为它们双击有执行或渲染语义，接管就会破坏系统行为：
+
+- `.bat` `.cmd` —— 原生关联是 `batfile` / `cmdfile`，`shell\open\command` 是 `"%1" %*`，**双击即执行脚本**；接管后脚本再也跑不起来，「以管理员身份运行」等右键动词也会一并消失。
+- `.js` `.mjs` `.cjs` —— 原生是 `JSFile` → `WScript.exe "%1" %*`，双击由 WSH 执行。
+- `.sh` `.bash` `.zsh` —— 原生是 `sh_auto_file` → `git-bash.exe`，双击由 Git Bash 执行。
+- `.ps1` —— 双击是执行 PowerShell 脚本。
+- `.ts` —— 与 MPEG-TS 视频文件同名冲突，接管会让视频文件双击变成打开编辑器。
+- `.html` `.htm` —— 双击用浏览器打开网页。
+- `.svg` —— 双击用浏览器打开图形。
+- `.csv` —— 双击用表格软件打开。
+- `.py` `.php` `.rb` `.lua` —— 装过对应解释器时双击可能直接运行。
+
+勾选的分组会**真正设为默认打开方式**，双击文件就用 QuillPad 打开。实现上只做一件可逆的事：把 `HKCU\Software\Classes\.ext` 的默认值写成 `QuillPad.TextFile`，并在写之前把原值备份到 `HKCU\Software\QuillPad\AssocBackup\.ext`（卸载时还原）。
+
+**QuillPad 不会覆盖你手动指定过的默认程序，也不会删除 Windows 的用户选择记录。** Windows 自 8 起有一份 `UserChoice` 记录，它优先于上面那个默认值、带哈希校验、任何程序都改不了、只能整键删除 —— 而删掉之后没有任何办法重建。所以当某个类型的 `UserChoice` 指向别的程序时，QuillPad **整条跳过**，一个键都不动；这类类型在对话框里会显示为「**受 Windows 保护**」，请到「设置 → 应用 → 默认应用 → QuillPad」里修改。
 
 取消勾选的分组只登记为「打开方式」候选，不动系统默认程序。
 
-装完之后还能改：**菜单 → 文件 → 文件关联…**。对话框按注册表真实状态回填（全部为默认 / 部分 / 未设），勾选后点「应用」，只对发生变化的组写一次；里面的「打开 Windows 默认应用设置…」直接跳到系统页面，也能在「设置 → 应用 → 默认应用 → QuillPad」里逐项改。
+装完之后还能改：**菜单 → 文件 → 文件关联…**。对话框按注册表真实状态回填（全部为默认 / 部分 / 未设 / 受 Windows 保护），每组下面另有一行灰字列出「只进打开方式」的类型。勾选后点「应用」，只对发生变化的组写一次，结果会如实告诉你「已设置 N 个 / M 个未改动（其中 K 个受 Windows 保护）/ J 个不在可设置范围」。里面的「打开 Windows 默认应用设置…」直接跳到系统页面。
 
-企业批量部署想完全不动默认关联：`QuillPad-Setup-v1.0.6.exe /S /NOASSOC`。
+企业批量部署想完全不动默认关联：`QuillPad-Setup-v1.0.6.exe /S`（静默安装本来就不接管默认关联）或 `/S /NOASSOC`。
 
 这些注册项都在 `HKCU` 下，不需要管理员权限；卸载时默认关联、能力注册（`Software\QuillPad\Capabilities` 与 `RegisteredApplications`）、ProgID、右键菜单全部反注册。**只撤销指向 QuillPad 的项**：你后来自己改回别的程序的类型不会被误删。
 
 对任意文件右键 →「用 QuillPad 打开」也可以；选中多个文件时只会打开第一个（Windows 对自定义动词的限制）。
+
+#### 从 v1.0.6 及更早版本升级：如何修复被接管的类型
+
+v1.0.3–v1.0.6 有一个严重缺陷：安装或应用内勾选时，会把上面那 18 个类型（`.bat` `.cmd` `.js` `.sh` 等）的默认程序也改成 QuillPad，并删掉 Windows 的 `UserChoice` 记录。结果是**双击脚本不再执行**、「以管理员身份运行」等右键动词消失。升级到本版本后这些类型不会再被接管，但**已经造成的改动需要修一次**。
+
+**方式一（推荐）：应用内一键修复**
+
+1. 菜单 → 文件 → 文件关联… → 底部「**检查并修复被旧版本接管的类型…**」。
+2. 按钮先做一次**只读体检**，列出「将被修复」的类型与「无法自动修复」的类型；这一步不改任何注册表。
+3. 确认无误后点「修复」才会真正写注册表；点「取消」则什么都不做。
+4. 修复完成后会展示实际结果（已修复 / 未改动 / 需手动处理）。
+
+**方式二：手动兜底（应用内修复不可用时）**
+
+用「管理员身份」打开 PowerShell，逐个删除被接管的默认值。删掉 `HKCU\Software\Classes\.ext` 的默认值之后，`HKEY_CLASSES_ROOT` 会回落到 `HKLM` 的原生关联（`.cmd` 回到 `cmdfile`，双击执行与右键动词一并恢复）：
+
+```powershell
+# 先看一眼哪些类型被接成了 QuillPad
+Get-ChildItem 'HKCU:\Software\Classes' -ErrorAction SilentlyContinue |
+  Where-Object { $_.PSChildName -like '.*' } |
+  ForEach-Object {
+    $v = (Get-Item $_.PSPath).GetValue('')
+    if ($v -eq 'QuillPad.TextFile') { $_.PSChildName }
+  }
+
+# 确认清单无误后，逐个删除（把 .cmd .bat 换成上一步列出的类型）
+foreach ($e in '.cmd', '.bat', '.js', '.sh') {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\$e", $true)
+  if ($rk) { $rk.DeleteValue('', $false); $rk.Close() }
+}
+```
+
+> 只想预览、不想动手的话，同一个对话框里的「检查并修复…」在点「修复」之前都是只读的。
+
 
 ## 三、便携版用法
 
@@ -130,7 +178,7 @@ QuillPad-Uninstaller-v1.0.6.exe /SCAN /S    只扫描不删除
 - **用户数据**：`%APPDATA%\QuillPad`（标签会话、主题、字号、最近文件、窗口位置、宏 `macros.json`、插件与插件状态、IndexedDB 文件句柄、各级缓存）、`%LOCALAPPDATA%\QuillPad`、`%LOCALAPPDATA%\quillpad-updater`、`%LOCALAPPDATA%\Temp\QuillPad`、`%LOCALAPPDATA%\CrashDumps\QuillPad.exe.*.dmp`；
 - **快捷方式**：开始菜单（含「卸载 QuillPad.lnk」）、桌面、快速启动、任务栏固定项，当前用户与所有用户两个范围都扫；
 - **注册表**：所有 QuillPad 卸载项（不论版本、不论键名是 GUID 还是名称）、`QuillPad.TextFile` ProgID、`Applications\QuillPad.exe`、`*\shell\QuillPad` 右键菜单、各扩展名的 `OpenWithProgids` / `OpenWithList` 槽位、App Paths、Run 自启项，以及资源管理器缓存里的 MuiCache 与关联 Toast 值；
-- 若某个扩展名的默认程序就是 QuillPad，会撤销那条 `UserChoice`（恢复成「没有默认程序」），不会把默认关联指向一个已经删掉的程序；
+- 若某个扩展名的默认程序就是 QuillPad，卸载时会按接管前写下的备份（`HKCU\Software\QuillPad\AssocBackup\.ext`）把 `HKCU\Software\Classes\.ext` 的默认值还原，而不是让它指向一个已经删掉的程序；`UserChoice` 只在它指向 QuillPad 自己时才撤销，指向别的程序的一律不碰，`UserChoiceLatest` 全程不碰；
 - 最后通知资源管理器刷新文件关联图标。
 
 只删安装目录会留下右键菜单与「打开方式」里的无效项，所以务必走卸载入口。任务栏上手动固定的图标：卸载器会删除对应的固定项文件；若系统仍显示，右键「从任务栏取消固定」即可。

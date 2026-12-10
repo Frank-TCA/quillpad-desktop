@@ -9,7 +9,15 @@ import { allCommands, commandShortcutLabels, IS_MAC } from '../core/commands.js'
 import { APP_VERSION_LABEL } from '../core/version.js';
 import { LANGUAGES, languageLabel } from '../editor/languages.js';
 import { assocGroups, assocAllExts, ASSOC_PROGID } from '../core/associations.js';
-import { assocStatus, assocApply, openDefaultApps, canManageAssociations } from '../core/desktop.js';
+import {
+  assocStatus,
+  assocApply,
+  assocAudit,
+  assocRepair,
+  openDefaultApps,
+  canManageAssociations,
+  canRepairAssociations,
+} from '../core/desktop.js';
 import { toast } from './toast.js';
 import { t } from '../core/i18n.js';
 
@@ -611,8 +619,12 @@ export function aboutDialog() {
  * （全是我们就是勾上、部分是我们就是半选），点「应用」只对**发生变化的组**
  * 下发一次写操作 —— 全部都没变时不会白跑一遍注册表写入。
  *
- * 写注册表在主进程（`qp:assoc-apply`），这里只管界面与状态回读。
- * 浏览器模式下不可用，命令本身会被置灰。
+ * **只下发 `g.defaultable`**：每组另有一行只读灰字列出 `g.openWithOnly`
+ * （18 个双击有执行 / 渲染语义的类型），它们在结构上不可能被勾选，也永远不会
+ * 被写进注册表的默认值 —— 这正是 v1.0.3–v1.0.6 破坏 .cmd 双击执行的成因。
+ *
+ * 写注册表在主进程（`qp:assoc-apply` / `qp:assoc-repair`），这里只管界面与
+ * 状态回读。浏览器模式下不可用，命令本身会被置灰。
  *
  * @return {Promise<{changed: number}|null>} 取消返回 null
  */
@@ -631,6 +643,7 @@ export function associationsDialog() {
 
   const groups = assocGroups();
   const exts = assocAllExts();
+  const repairAvailable = canRepairAssociations();
 
   /**
    * 组内的扩展名摘要：前 4 个原样列出，剩下的折成「+N」。
@@ -641,16 +654,43 @@ export function associationsDialog() {
   const summarize = (list) =>
     list.length <= 4 ? list.join(' ') : `${list.slice(0, 4).join(' ')} +${list.length - 4}`;
 
+  /**
+   * 「只进打开方式」灰字行里的扩展名清单：有 notes 的补一句括注说明原因。
+   * @param {{openWithOnly: string[], notes?: Record<string, string>}} g
+   * @return {string}
+   */
+  const openWithItems = (g) =>
+    g.openWithOnly
+      .map((ext) => {
+        const why = g.notes && g.notes[ext];
+        return (
+          `<code class="qp-assoc__owext">${escapeHtml(ext)}</code>` +
+          (why ? `<span class="qp-assoc__owwhy">${escapeHtml(`（${why}）`)}</span>` : '')
+        );
+      })
+      .join(' ');
+
   const rows = groups
-    .map(
-      (g) =>
+    .map((g) => {
+      const openWithRow = g.openWithOnly.length
+        ? `<div class="qp-assoc__openwith" data-openwith="${escapeHtml(g.id)}">` +
+          `<span class="qp-assoc__owlabel">${t(
+            '以下类型只加入「打开方式」列表，不接管默认程序：',
+            'The following types are only added to the "Open with" list and never become the default:',
+          )}</span> ` +
+          openWithItems(g) +
+          `</div>`
+        : '';
+      return (
         `<label class="qp-assoc__row">` +
         `<input type="checkbox" data-group="${escapeHtml(g.id)}" />` +
         `<span class="qp-assoc__name">${escapeHtml(g.label)}</span>` +
-        `<span class="qp-assoc__exts">${escapeHtml(summarize(g.exts))}</span>` +
-        `<span class="qp-assoc__state" data-state="${escapeHtml(g.id)}">${t('读取中…', 'Checking…')}</span>` +
-        `</label>`,
-    )
+        `<span class="qp-assoc__exts">${escapeHtml(summarize(g.defaultable))}</span>` +
+        `<span class="qp-assoc__state" data-state="${escapeHtml(g.id)}" data-assoc-state="loading">${t('读取中…', 'Checking…')}</span>` +
+        `</label>` +
+        openWithRow
+      );
+    })
     .join('');
 
   return openModal({
@@ -663,6 +703,10 @@ export function associationsDialog() {
         'Checked types open in QuillPad on double-click. Unchecking removes the association pointing at QuillPad and lets Windows fall back to its previous default.',
       )}</p>` +
       rows +
+      `<p class="qp-assoc__hint">${t(
+        '若你手动指定过某个类型的默认程序，Windows 会保留你的选择 —— QuillPad 不会覆盖它，也不会删除 Windows 的用户选择记录。这类类型会显示为「受 Windows 保护」，请到「设置 → 应用 → 默认应用 → QuillPad」里修改。',
+        'If you picked a default program for a type yourself, Windows keeps your choice — QuillPad never overrides it and never deletes Windows\' user-choice record. Such types show up as "Protected by Windows"; change them in Settings → Apps → Default apps → QuillPad.',
+      )}</p>` +
       `<p class="qp-assoc__note" data-note>${t(
         '状态来自注册表：显示「全部为默认」的组不用再应用一次。',
         'Status is read from the registry — groups already fully associated need no change.',
@@ -670,41 +714,74 @@ export function associationsDialog() {
       `<button class="btn is-ghost qp-assoc__sysbtn" data-open-default-apps type="button">${t(
         '打开 Windows 默认应用设置…',
         'Open Windows Default Apps…',
-      )}</button>`,
+      )}</button>` +
+      (repairAvailable
+        ? `<button class="btn is-ghost qp-assoc__repairbtn" data-assoc-repair type="button">${t(
+            '检查并修复被旧版本接管的类型…',
+            'Check and repair types taken over by older versions…',
+          )}</button>`
+        : ''),
     actions: [
       { label: t('取消', 'Cancel'), value: null, kind: 'ghost' },
       { label: t('应用', 'Apply'), value: '__APPLY__', kind: 'primary', defaultAction: true },
     ],
     onMount: (body, api) => {
       const note = body.querySelector('[data-note]');
-      /** @type {Map<string, {def: string, userChoice: string}>} 扩展名 -> 当前指向 */
+      /** @type {Map<string, {def: string, userChoice: string, protected?: boolean}>} 扩展名 -> 当前指向 */
       let current = new Map();
 
-      /** 该组里有多少扩展名当前指向我们。 */
+      /** 该组「可设为默认」的扩展名里，当前指向我们的个数。 */
       const oursCount = (g) =>
-        g.exts.filter((e) => {
+        g.defaultable.filter((e) => {
           const item = current.get(e);
           if (!item) return false;
           return (item.userChoice || item.def) === ASSOC_PROGID;
         }).length;
 
+      /** 该组里被 Windows 用户选择记录保护住（指向别的程序）的扩展名个数。 */
+      const protectedCount = (g) =>
+        g.defaultable.filter((e) => {
+          const item = current.get(e);
+          return !!(item && item.protected);
+        }).length;
+
       const fillChecked = () => {
         for (const g of groups) {
           const box = body.querySelector(`[data-group="${g.id}"]`);
+          // `data-state` 只承载**分组 id**（查找键），状态值写在 `data-assoc-state`。
+          // 两者共用一个属性时，第一次 fillChecked() 就会把查找键覆盖成状态值，
+          // 之后每次 refresh() 都找不到单元格，状态文字永久冻结。
           const cell = body.querySelector(`[data-state="${g.id}"]`);
           const n = oursCount(g);
+          const p = protectedCount(g);
+          const total = g.defaultable.length;
           if (cell) {
-            cell.textContent =
-              n === 0
-                ? t('未设为默认', 'Not default')
-                : n === g.exts.length
-                  ? t('全部为默认', 'All default')
-                  : t(`${n}/${g.exts.length} 为默认`, `${n}/${g.exts.length} default`);
-            cell.dataset.state = n === 0 ? 'none' : n === g.exts.length ? 'all' : 'some';
+            if (p > 0) {
+              // 第三种状态：Windows 记录了用户自己的选择，我们改不动，也不该改。
+              cell.innerHTML =
+                escapeHtml(
+                  t(
+                    '受 Windows 保护（需到系统设置修改）',
+                    'Protected by Windows (change it in Settings)',
+                  ),
+                ) +
+                ` <a class="qp-assoc__golink" href="#" data-goto-settings>${escapeHtml(
+                  t('去设置', 'Open settings'),
+                )}</a>`;
+              cell.dataset.assocState = 'protected';
+            } else {
+              cell.textContent =
+                n === 0
+                  ? t('未设为默认', 'Not default')
+                  : n === total
+                    ? t('全部为默认', 'All default')
+                    : t(`${n}/${total} 为默认`, `${n}/${total} default`);
+              cell.dataset.assocState = n === 0 ? 'none' : n === total ? 'all' : 'some';
+            }
           }
           if (box) {
-            box.checked = n === g.exts.length;
-            box.indeterminate = n > 0 && n < g.exts.length;
+            box.checked = n === total && p === 0;
+            box.indeterminate = n > 0 && n < total;
           }
         }
       };
@@ -723,8 +800,14 @@ export function associationsDialog() {
       const applyBtn = body.parentElement.querySelector('.btn.is-primary');
       const apply = async () => {
         if (applyBtn) applyBtn.disabled = true;
-        if (note) note.textContent = t('正在写入…', 'Applying…');
+        if (note) {
+          note.classList.remove('is-error');
+          note.textContent = t('正在写入…', 'Applying…');
+        }
         let changed = 0;
+        let protectedTotal = 0;
+        const skipped = new Set();
+        const dropped = new Set();
         const errs = [];
         try {
           for (const g of groups) {
@@ -732,10 +815,24 @@ export function associationsDialog() {
             const wantOn = !!(box && box.checked);
             const n = oursCount(g);
             // 已经是目标状态就跳过：没变化的组不值得再跑一次写入
-            if (wantOn ? n === g.exts.length : n === 0) continue;
-            const res = await assocApply(g.exts, wantOn);
-            if (!res.ok) errs.push(`${g.label}：${res.error || res.code || 'error'}`);
-            else changed += res.count || g.exts.length;
+            if (wantOn ? n === g.defaultable.length : n === 0) continue;
+            // 只下发「可设为默认」的清单 —— 18 个 openwith-only 结构上不可能被勾选。
+            const res = await assocApply(g.defaultable, wantOn);
+            if (!res.ok) {
+              errs.push(
+                res.code === 'ENOTALLOWED'
+                  ? `${g.label}：${t(
+                      '这一组没有可设置的类型（不在内置清单内）',
+                      'Nothing to set in this group (not in the built-in list)',
+                    )}`
+                  : `${g.label}：${res.error || res.code || 'error'}`,
+              );
+              continue;
+            }
+            changed += Number(res.count) || 0;
+            protectedTotal += Number(res.protectedCount) || 0;
+            (res.skipped || []).forEach((e) => skipped.add(e));
+            (res.dropped || []).forEach((e) => dropped.add(e));
           }
         } finally {
           if (applyBtn) applyBtn.disabled = false;
@@ -748,7 +845,34 @@ export function associationsDialog() {
           await refresh();
           return;
         }
+        // 结果如实反映主进程返回：count 不再等于 exts.length。
+        const parts = [];
+        if (changed) parts.push(t(`已设置 ${changed} 个`, `Set ${changed}`));
+        if (skipped.size) {
+          parts.push(
+            protectedTotal
+              ? t(
+                  `${skipped.size} 个未改动（其中 ${protectedTotal} 个受 Windows 保护）`,
+                  `${skipped.size} left unchanged (${protectedTotal} protected by Windows)`,
+                )
+              : t(`${skipped.size} 个未改动`, `${skipped.size} left unchanged`),
+          );
+        }
+        if (dropped.size) {
+          parts.push(
+            t(`${dropped.size} 个不在可设置范围`, `${dropped.size} outside the allowed list`),
+          );
+        }
+        const summary = parts.join('，');
         if (changed) toast(t(`已更新 ${changed} 个文件关联`, `Updated ${changed} file associations`), 'success');
+        // 有被跳过 / 被白名单丢弃的类型时**不关框**：让用户看清「哪些没生效」，
+        // 而不是只看到一个「已更新 N 个」的提示就完事。
+        if (skipped.size || dropped.size) {
+          if (note) note.textContent = summary;
+          await refresh();
+          return;
+        }
+        if (note) note.textContent = summary || t('没有需要改动的类型', 'Nothing needed changing');
         api.resolve({ changed });
       };
 
@@ -765,14 +889,166 @@ export function associationsDialog() {
         );
       }
 
+      const openSettings = async () => {
+        const res = await openDefaultApps();
+        if (!res.ok && note) {
+          note.textContent = res.error || t('打不开系统设置', 'Could not open Windows settings');
+          note.classList.add('is-error');
+        }
+      };
+
       const sysBtn = body.querySelector('[data-open-default-apps]');
-      if (sysBtn) {
-        sysBtn.addEventListener('click', async () => {
-          const res = await openDefaultApps();
-          if (!res.ok && note) {
-            note.textContent = res.error || t('打不开系统设置', 'Could not open Windows settings');
+      if (sysBtn) sysBtn.addEventListener('click', () => void openSettings());
+
+      // 状态单元格里的「去设置」小链接：它在 <label> 里，必须拦掉默认行为，
+      // 否则点链接会顺带把这一组的勾选框翻过来。
+      body.addEventListener('click', (e) => {
+        const link = e.target instanceof Element ? e.target.closest('[data-goto-settings]') : null;
+        if (!link) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void openSettings();
+      });
+
+      // ------------------------------------------------------------ 修复入口
+      // 硬性顺序：assocAudit（只读）→ assocRepair dryRun（只读预览）→ 显式确认
+      // → 才发 dryRun:false 写注册表。取消（confirmed !== true）时一个键都不碰。
+      // 静态断言 S16 会校验这个结构（恰好两处 assocRepair，真修那处在守卫之后）。
+      const runRepair = async () => {
+        const audit = await assocAudit();
+        if (!audit.ok) {
+          if (note) {
+            note.textContent = audit.error || t('读取文件关联失败', 'Could not read file associations');
             note.classList.add('is-error');
           }
+          return;
+        }
+        const hijacked = audit.hijacked || [];
+        const auditManual = audit.needsManual || [];
+        if (!hijacked.length && !auditManual.length) {
+          await openModal({
+            title: t('检查被旧版本接管的类型', 'Check types taken over by older versions'),
+            glyph: 'info',
+            bodyHtml: `<p>${t(
+              '没有发现被旧版本接管的类型。',
+              'No types taken over by an older version were found.',
+            )}</p>`,
+            actions: [{ label: t('关闭', 'Close'), value: true, kind: 'primary', defaultAction: true }],
+          });
+          return;
+        }
+
+        // 确认框里显示的必须是 repair **真实会做的事**，而不是 audit 的粗分类：
+        // audit 说「被接管」的 18 个里，有的会被 UserChoice 挡住而整条跳过。
+        // dryRun 同样是纯只读，注册表零变化。
+        const preview = await assocRepair({ dryRun: true });
+        if (!preview.ok) {
+          if (note) {
+            note.textContent = preview.error || preview.code || 'error';
+            note.classList.add('is-error');
+          }
+          return;
+        }
+        const willRepair = preview.repaired || [];
+        const willSkip = preview.skipped || [];
+        const unknownAfter = preview.becomesUnknown || [];
+        const manual = preview.needsManual || [];
+
+        const auditItems = new Map((audit.items || []).map((i) => [i.ext, i]));
+        const reasonOf = (ext) => {
+          const item = auditItems.get(ext) || {};
+          if (item.userChoice && item.userChoice !== ASSOC_PROGID) {
+            return t(
+              'Windows 的用户选择记录指向其他程序，QuillPad 不覆盖也不删除',
+              'Windows records another program as your choice; QuillPad neither overrides nor deletes it',
+            );
+          }
+          return t('当前默认程序不是 QuillPad', 'The current default program is not QuillPad');
+        };
+        const skipRows = willSkip
+          .map((ext) => `<li><code>${escapeHtml(ext)}</code> — ${escapeHtml(reasonOf(ext))}</li>`)
+          .join('');
+        const manualRows = manual
+          .map(
+            (ext) =>
+              `<li><code>${escapeHtml(ext)}</code> — ${escapeHtml(
+                t(
+                  'Windows 的用户选择记录仍指向 QuillPad，需到「设置 → 应用 → 默认应用」里手动改回',
+                  'Windows still records QuillPad as your choice — change it back in Settings → Apps → Default apps',
+                ),
+              )}</li>`,
+          )
+          .join('');
+
+        const confirmed = await openModal({
+          title: t('修复被旧版本接管的类型', 'Repair types taken over by older versions'),
+          glyph: 'alert',
+          glyphKind: 'danger',
+          wide: true,
+          bodyHtml:
+            `<p>${t(
+              '以下类型被旧版本错误地改成了用 QuillPad 打开。修复后，双击这些文件将恢复为系统原生的执行 / 打开方式。',
+              'The following types were wrongly set to open in QuillPad by an older version. After the repair, double-clicking them goes back to the system\'s native run / open behaviour.',
+            )}</p>` +
+            `<p>${t('将被修复：', 'Will be repaired:')} <code>${escapeHtml(willRepair.join(' ') || '-')}</code></p>` +
+            (unknownAfter.length
+              ? `<p>${t(
+                  '以下类型修复后将没有默认程序，双击会弹出「选择打开方式」—— 这与安装 QuillPad 之前的系统状态一致：',
+                  'After the repair these types will have no default program, so double-clicking shows the "Choose an app" prompt — the same state the system was in before QuillPad was installed:',
+                )}</p>` +
+                `<p><code>${escapeHtml(unknownAfter.join(' '))}</code></p>`
+              : '') +
+            (skipRows
+              ? `<p>${t('不会改动：', 'Will not be changed:')}</p>` +
+                `<ul class="qp-assoc__manual">${skipRows}</ul>`
+              : '') +
+            (manualRows
+              ? `<p>${t('以下类型无法自动修复：', 'These cannot be repaired automatically:')}</p>` +
+                `<ul class="qp-assoc__manual">${manualRows}</ul>`
+              : ''),
+          actions: [
+            { label: t('取消', 'Cancel'), value: false, kind: 'ghost' },
+            // 不标 defaultAction：破坏性动作不该是默认选项，焦点落在「取消」上。
+            { label: t('修复', 'Repair'), value: true, kind: 'danger' },
+          ],
+        });
+        if (confirmed !== true) return;
+
+        const res = await assocRepair({ dryRun: false });
+        if (!res.ok) {
+          if (note) {
+            note.textContent = res.error || res.code || 'error';
+            note.classList.add('is-error');
+          }
+          return;
+        }
+        const repaired = res.repaired || [];
+        const skippedExts = res.skipped || [];
+        const manualAfter = res.needsManual || [];
+        const unknown = res.becomesUnknown || [];
+        await openModal({
+          title: t('修复结果', 'Repair result'),
+          glyph: 'info',
+          wide: true,
+          bodyHtml:
+            `<p>${t('已修复：', 'Repaired:')} <code>${escapeHtml(repaired.join(' ') || '-')}</code></p>` +
+            (unknown.length
+              ? `<p>${t(
+                  '其中以下类型现在没有默认程序（系统原生状态）：',
+                  'Of those, these types now have no default program (the system\'s native state):',
+                )} <code>${escapeHtml(unknown.join(' '))}</code></p>`
+              : '') +
+            `<p>${t('未改动：', 'Left unchanged:')} <code>${escapeHtml(skippedExts.join(' ') || '-')}</code></p>` +
+            `<p>${t('需手动处理：', 'Needs manual action:')} <code>${escapeHtml(manualAfter.join(' ') || '-')}</code></p>`,
+          actions: [{ label: t('关闭', 'Close'), value: true, kind: 'primary', defaultAction: true }],
+        });
+        await refresh();
+      };
+
+      const repairBtn = body.querySelector('[data-assoc-repair]');
+      if (repairBtn) {
+        repairBtn.addEventListener('click', () => {
+          void runRepair();
         });
       }
 

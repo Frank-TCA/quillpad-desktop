@@ -2,6 +2,42 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [v1.0.7] - 未发布
+
+### 修复（安全）
+
+- **v1.0.3–v1.0.6 会破坏 `.bat` / `.cmd` / `.js` / `.sh` 等 18 个扩展名的双击行为。**
+  安装器与应用内「文件关联…」都会把 `HKCU\Software\Classes\.ext` 的默认值写成
+  `QuillPad.TextFile` 并删掉 `UserChoice`，而 `HKEY_CLASSES_ROOT` 是
+  `HKLM\Software\Classes` 与 `HKCU\Software\Classes` 的合并视图、HKCU 覆盖 HKLM ——
+  于是 `.bat` / `.cmd` 原生的 `batfile` / `cmdfile`（`shell\open\command = "%1" %*`，
+  双击即执行）被遮蔽，**双击脚本不再执行**，`runas`（以管理员身份运行）等右键动词
+  也一并消失；`.js`（`JSFile` → `WScript.exe`）、`.sh`（`sh_auto_file` → `git-bash.exe`）
+  同理，`.ts` 还会与 MPEG-TS 视频撞名。现在这 18 个类型**只进「打开方式」列表，永不
+  接管默认程序**，并在安装端与应用端各加了一道硬编码兜底拒绝。
+- **不再删除 Windows 的用户选择记录（`UserChoice`）。** 该记录自 Windows 8 起优先于
+  类默认值、带哈希校验，任何程序都改不了、只能整键删除，而删掉之后**没有任何办法
+  重建** —— 用户的选择就此永久丢失。现在指向别的程序时整条扩展名都不碰；应用内
+  「文件关联…」同样只在撤销「指向 QuillPad 自己」的那一条时才动它。
+- **应用内「文件关联…」不再接受任意扩展名。** 过去前端传什么主进程就写什么，
+  现在只有内置清单里的类型会被接受（可设为默认的 32 个 / 只进「打开方式」的 18 个），
+  白名单之外的（含全部 18 个危险类型）一律拒绝并如实回报。
+
+### 变更
+
+- **静默安装 `/S` 默认不再接管任何默认关联**，只登记「打开方式」候选与能力清单
+  （静默安装看不到关联页，用户没有机会做出选择）。`/NOASSOC` 依旧可用。
+
+### 新增
+
+- **接管默认关联前会备份原值**到 `HKCU\Software\QuillPad\AssocBackup\.ext`
+  （`PrevDefault` / `PrevUserChoiceProgId` / `HasPrevDefault` / `BackedUp`，幂等），
+  卸载时按备份还原成接管之前的样子。
+- **菜单 → 文件 → 文件关联… 里新增「检查并修复被旧版本接管的类型」。** 先做只读体检
+  列出被接管的类型与无法自动修复的类型，**必须显式确认**后才写注册表；取消则什么
+  都不做。修复会把 `HKCU\Software\Classes\.ext` 的默认值还原 / 删除，让 HKCR 回落到
+  `HKLM` 的原生关联 —— `.cmd` 回到 `cmdfile`，双击执行与 `runas` 动词一并恢复。
+
 ## [v1.0.6] - 2026-11-19
 
 ### 修复

@@ -1361,12 +1361,78 @@ ipcMain.handle('qp:write-file', (_event, filePath, text, opts) =>
  * 中文与引号在命令行上被转义坏。
  *
  * 全部写 HKCU：与 per-user 安装一致，不需要提权。
+ *
+ * ---------------------------------------------------------------- 安全红线
+ *
+ * v1.0.3–v1.0.6 的事故：把 HKCU\Software\Classes\.cmd 的默认值写成我们的 ProgID
+ * 并删掉 UserChoice，导致 .cmd 双击不再执行脚本。三个必须守住的规则：
+ *
+ *   1. **永不删除 / 改写 UserChoice**。它是用户显式选择的最高优先记录，带哈希
+ *      校验，删掉后无法重建 —— 用户的选择就此永久丢失。指向别的程序时整条跳过。
+ *   2. **18 个 openwith-only 扩展名永不被设为默认**（ASSOC_OPENWITH_ONLY）。
+ *      它们双击有执行 / 渲染语义：.bat/.cmd 是 cmdfile/batfile（open = "%1" %*），
+ *      .js 是 JSFile → WScript.exe，.sh 是 sh_auto_file → git-bash.exe，
+ *      .ts 会和 MPEG-TS 视频撞名。接管 = 脚本再也跑不起来。
+ *   3. **接管前必须备份**，卸载 / 修复时才能还原成原样。
+ *
+ * 白名单是**唯一**的准入闸门：前端传什么都先过 normalizeAssocExts(raw, allowed)。
  */
 
 /** 与 installer.nsh / traces.nsh 里的 QP_PROGID 必须一致。 */
 const ASSOC_PROGID = 'QuillPad.TextFile';
 /** 关联页只认「.xxx」形状的扩展名，挡掉注入与拼写错误。 */
 const ASSOC_EXT_RE = /^\.[a-z0-9]{1,12}$/i;
+
+/**
+ * 允许被设为默认打开方式的 32 个扩展名。
+ *
+ * **硬编码，不运行时 import**：main.cjs 是 CJS，而 `src/core/associations.js` 是
+ * ESM 且带 i18n 导入，两者无法共享代码。漂移由 `scripts/uninstall-check.mjs` 的
+ * S8 静态断言兜住（逐元素与 `assocDefaultableExts()` 比对）。
+ *
+ * 顺序与 associations.js 的 defaultable 并集一致（markdown → plain → code → config）。
+ */
+const ASSOC_DEFAULTABLE = [
+  // markdown
+  '.md', '.markdown',
+  // plain
+  '.txt', '.log',
+  // code
+  '.jsx', '.tsx', '.css', '.scss', '.less', '.vue',
+  '.java', '.c', '.h', '.cpp', '.hpp', '.cs',
+  '.go', '.rs', '.sql',
+  // config
+  '.json', '.jsonc', '.xml', '.yml', '.yaml', '.toml',
+  '.ini', '.cfg', '.conf', '.properties', '.env',
+  '.tex', '.rst',
+];
+
+/**
+ * 永远只进「打开方式」列表的 18 个扩展名。
+ *
+ * 这些类型双击有执行 / 渲染语义，**任何路径都不得把它们写成默认 ProgID**。
+ * `qp:assoc-apply` 的白名单（ASSOC_DEFAULTABLE）已把它们排除在外；这里再单独
+ * 列一份，供 `qp:assoc-audit` / `qp:assoc-repair` 识别「被旧版本错误接管」的存量。
+ */
+const ASSOC_OPENWITH_ONLY = [
+  '.js', '.mjs', '.cjs', '.ts', '.html', '.htm',
+  '.py', '.php', '.rb', '.lua',
+  '.sh', '.bash', '.zsh', '.bat', '.cmd', '.ps1',
+  '.svg', '.csv',
+];
+
+/**
+ * 全部 50 个支持关联的扩展名（defaultable + openwith-only）。
+ *
+ * `qp:assoc-status` / `qp:assoc-audit` / `qp:assoc-repair` 用它 —— 这三条都需要
+ * 看到全部 50 个（含 openwith-only，否则存量修复找不到被误接管的 .cmd）。
+ */
+const ASSOC_ALL = [...ASSOC_DEFAULTABLE, ...ASSOC_OPENWITH_ONLY];
+
+/** 便于 O(1) 判定的 Set 形式。 */
+const ASSOC_DEFAULTABLE_SET = new Set(ASSOC_DEFAULTABLE);
+const ASSOC_OPENWITH_ONLY_SET = new Set(ASSOC_OPENWITH_ONLY);
+const ASSOC_ALL_SET = new Set(ASSOC_ALL);
 
 /**
  * 关联命令里要写的可执行文件路径。
@@ -1433,40 +1499,149 @@ function runPowerShell(script) {
 }
 
 /**
- * 规整前端传来的扩展名列表。
- * @param {unknown} raw
- * @return {string[]}
+ * 规整前端传来的扩展名列表，并按白名单过滤。
+ *
+ * 白名单是**唯一**的准入闸门：前端（渲染层）传什么都不信任，只有落在 `allowed`
+ * 里的扩展名才会进入后续的注册表写入。格式校验（ASSOC_EXT_RE）挡注入与拼写错误，
+ * 白名单挡「合法但不该碰」的类型 —— 后者才是 v1.0.3–v1.0.6 事故的真正防线。
+ *
+ * @param {unknown} raw 前端传来的原始值
+ * @param {Set<string>} allowed 允许通过的扩展名集合（小写、带头）
+ * @return {{exts: string[], dropped: string[]}} dropped = 被白名单或格式校验丢弃的
  */
-function normalizeAssocExts(raw) {
+function normalizeAssocExts(raw, allowed) {
   const list = Array.isArray(raw) ? raw : [];
   const out = [];
+  const dropped = [];
   for (const item of list) {
     let ext = String(item || '').trim().toLowerCase();
     if (!ext) continue;
     if (!ext.startsWith('.')) ext = `.${ext}`;
-    if (!ASSOC_EXT_RE.test(ext)) continue;
+    if (!ASSOC_EXT_RE.test(ext)) {
+      dropped.push(ext);
+      continue;
+    }
+    if (!(allowed instanceof Set) || !allowed.has(ext)) {
+      dropped.push(ext);
+      continue;
+    }
     if (!out.includes(ext)) out.push(ext);
   }
-  return out;
+  return { exts: out, dropped };
+}
+
+/**
+ * PowerShell 字符串字面量转义（单引号加倍）。
+ *
+ * 用字符串拼接而不是模板串：模板串里的 `${...}` 同时含正则字面量与嵌套引号，
+ * 会把 `scripts/i18n-audit.mjs` 的字符级扫描器带偏（它配对 `${}` 的花括号时
+ * 跳过字符串但不跳过正则），结果后续整段代码被误判成漏翻。
+ *
+ * @param {unknown} s
+ * @return {string}
+ */
+const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+
+/**
+ * PowerShell 侧共用的「读关联状态」片段。
+ *
+ * 返回每条扩展名的：HKCU 默认值、UserChoice ProgId、UserChoiceLatest 是否存在、
+ * 默认值来源、是否受保护，以及安装端 / 应用端写的备份内容。
+ * **全部只读** —— UserChoiceLatest 只做 Test-Path 探测，语义未验证，绝不写删。
+ *
+ * 注意：本函数返回的字符串会被拼进 PowerShell 脚本，**注释一律用英文**。
+ * `scripts/i18n-audit.mjs` 会扫描模板串里的中文字面量，PowerShell 的 `#` 注释
+ * 不在它的豁免范围内（它只豁免 `//` 与 `/* *\/`），中文注释会被判成漏翻。
+ *
+ * @param {string} list 形如 `'.md','.txt'` 的 PowerShell 数组字面量
+ * @return {string}
+ */
+function psReadAssocState(list) {
+  return `
+foreach ($e in @(${list})) {
+  $ck = "$base\\$e"
+  $uk = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$e\\UserChoice"
+  $ulk = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$e\\UserChoiceLatest"
+  $lk = "HKLM:\\Software\\Classes\\$e"
+  $bk = "HKCU:\\Software\\QuillPad\\AssocBackup\\$e"
+
+  # Does HKCU own a default value? Ask the value-name list for the empty name.
+  # GetValue('') returns $null for BOTH "value missing" and "value is empty
+  # string", so the name list is the only way to tell the two apart.
+  $hasCuDef = $false
+  $def = ''
+  if (Test-Path $ck) {
+    $ckItem = Get-Item -LiteralPath $ck
+    $hasCuDef = @($ckItem.GetValueNames()) -contains ''
+    if ($hasCuDef) { $def = [string]$ckItem.GetValue('') }
+  }
+
+  $uc = ''
+  if (Test-Path $uk) { $uc = [string](Get-ItemProperty -LiteralPath $uk).ProgId }
+
+  # UserChoiceLatest: probe only, never write or delete (new key on Win11 24H2+,
+  # semantics unverified).
+  $uclExists = Test-Path $ulk
+
+  # HKLM default value: tells us what HKCR falls back to once our value is gone.
+  $lmDef = ''
+  $hasLmDef = $false
+  if (Test-Path $lk) {
+    $lkItem = Get-Item -LiteralPath $lk
+    $hasLmDef = @($lkItem.GetValueNames()) -contains ''
+    if ($hasLmDef) { $lmDef = [string]$lkItem.GetValue('') }
+  }
+
+  # Backup written before we took the association over (see installer.nsh
+  # QP_ASSOC_DEFAULT and the Backup-Ext helper in qp:assoc-apply).
+  $hasBackup = $false
+  $prevDefault = ''
+  $prevUserChoice = ''
+  $hasPrevDefault = $false
+  $repairedAt = ''
+  if (Test-Path $bk) {
+    $bkProps = Get-ItemProperty -LiteralPath $bk
+    if ([string]$bkProps.BackedUp -eq '1') { $hasBackup = $true }
+    $prevDefault = [string]$bkProps.PrevDefault
+    $prevUserChoice = [string]$bkProps.PrevUserChoiceProgId
+    $hasPrevDefault = ([int]$bkProps.HasPrevDefault -eq 1)
+    $repairedAt = [string]$bkProps.RepairedAt
+  }
+
+  $defSource = if ($hasCuDef) { 'hkcu' } elseif ($hasLmDef) { 'hklm' } else { 'none' }
+  $protected = ($uc -ne '' -and $uc -ne $progId)
+
+  $items += [pscustomobject]@{
+    ext = $e
+    def = $def
+    userChoice = $uc
+    userChoiceLatestExists = [bool]$uclExists
+    defSource = $defSource
+    protected = [bool]$protected
+    hklmDef = $lmDef
+    hasHkcuDefault = [bool]$hasCuDef
+    hasHklmDefault = [bool]$hasLmDef
+    hasBackup = [bool]$hasBackup
+    prevDefault = $prevDefault
+    prevUserChoice = $prevUserChoice
+    hasPrevDefault = [bool]$hasPrevDefault
+    repairedAt = $repairedAt
+  }
+}
+`;
 }
 
 ipcMain.handle('qp:assoc-status', async (_event, payload) => {
-  const exts = normalizeAssocExts(payload && payload.exts);
+  const { exts } = normalizeAssocExts(payload && payload.exts, ASSOC_ALL_SET);
   if (!exts.length) return { ok: false, code: 'EEMPTY', error: t('没有可查询的扩展名', 'No extensions to query') };
-  const list = exts.map((e) => `'${e}'`).join(',');
+  const list = exts.map(psQuote).join(',');
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
+$progId = '${ASSOC_PROGID}'
+$base = 'HKCU:\\Software\\Classes'
 $items = @()
-foreach ($e in @(${list})) {
-  $def = ''
-  $k = "HKCU:\\Software\\Classes\\$e"
-  if (Test-Path $k) { $def = [string](Get-Item -LiteralPath $k).GetValue('') }
-  $uc = ''
-  $uk = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$e\\UserChoice"
-  if (Test-Path $uk) { $uc = [string](Get-ItemProperty -LiteralPath $uk).ProgId }
-  $items += [pscustomobject]@{ ext = $e; def = $def; userChoice = $uc }
-}
-@{ items = @($items); progId = '${ASSOC_PROGID}' } | ConvertTo-Json -Compress
+${psReadAssocState(list)}
+@{ items = @($items); progId = $progId } | ConvertTo-Json -Compress -Depth 4
 `;
   const res = await runPowerShell(script);
   if (!res.ok) return { ok: false, code: 'EPS', error: res.error };
@@ -1478,28 +1653,70 @@ foreach ($e in @(${list})) {
   }
 });
 
+/**
+ * PowerShell 的 ConvertTo-Json 在「单元素数组」上可能退化成标量，统一收成数组。
+ *
+ * @param {unknown} v
+ * @return {string[]}
+ */
+function asStringArray(v) {
+  if (Array.isArray(v)) return v.map((x) => String(x));
+  if (v === null || v === undefined || v === '') return [];
+  return [String(v)];
+}
+
+/* ------------------------------------------------------------------ qp:assoc-apply
+ *
+ * 安全接管 / 撤销。相对 v1.0.3–v1.0.6 的三处行为改变：
+ *
+ *   1. **不再删除 UserChoice**。旧实现无条件 `Remove-Item $uk -Recurse -Force`，
+ *      把用户显式选择的记录连根拔掉（带哈希校验，删了无法重建）。现在：指向
+ *      别的程序时整条扩展名都不碰默认值，只把它登记进「打开方式」候选。
+ *   2. **白名单收窄**：`on` 只接受 ASSOC_DEFAULTABLE 的 32 个；18 个
+ *      openwith-only 即使前端误传也会被 normalizeAssocExts 丢弃。
+ *   3. **接管前备份**（幂等），撤销时按备份还原成接管之前的样子。
+ *
+ * 撤销（on=false）仍然允许 openwith-only —— 存量被误接管的 .cmd 要靠它还原。
+ */
 ipcMain.handle('qp:assoc-apply', async (_event, payload) => {
-  const exts = normalizeAssocExts(payload && payload.exts);
-  if (!exts.length) return { ok: false, code: 'EEMPTY', error: t('没有可设置的扩展名', 'No extensions to set') };
   const on = payload && payload.on !== false;
+  // 打开（on）只认 32 个 defaultable；撤销（off）放开到全部 50 个，
+  // 否则被旧版本错误接管的 .cmd 永远没有还原入口。
+  const allowed = on ? ASSOC_DEFAULTABLE_SET : ASSOC_ALL_SET;
+  const { exts, dropped } = normalizeAssocExts(payload && payload.exts, allowed);
+  if (!exts.length) {
+    return {
+      ok: false,
+      code: 'ENOTALLOWED',
+      dropped,
+      error: t('没有可设置的扩展名', 'No extensions to set'),
+    };
+  }
   const exe = assocTargetExe();
   if (!app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) {
-    // 开发模式下 app.getPath('exe') 是 electron.exe，写进关联只会把文件指到壳上
-    return { ok: false, code: 'EDEV', error: t('开发模式下不修改文件关联', 'File associations are not modified in dev mode') };
+    // 开发模式下 app.getPath('exe') 是 electron.exe，写进关联只会把文件指到壳上。
+    // 必须带上 dropped：UI 靠它提示「N 个不在可设置范围」，早退时丢了会静默消失。
+    return {
+      ok: false,
+      code: 'EDEV',
+      dropped,
+      error: t('开发模式下不修改文件关联', 'File associations are not modified in dev mode'),
+    };
   }
-  const list = exts.map((e) => `'${e}'`).join(',');
+  const list = exts.map(psQuote).join(',');
   const onFlag = on ? '$true' : '$false';
   // 注册表里给人看的两个名字跟随界面语言（与安装器写的默认值同义）
   const typeName = t('QuillPad 文本文件', 'QuillPad text file');
   const appDesc = t('QuillPad 文本与 Markdown 编辑器', 'QuillPad text & Markdown editor');
   const openVerb = t('用 QuillPad 打开(&Q)', 'Open with QuillPad');
-  const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
   const script = `
 $ErrorActionPreference = 'Stop'
-$exe = ${psq(exe)}
+$exe = ${psQuote(exe)}
 $progId = '${ASSOC_PROGID}'
 $base = 'HKCU:\\Software\\Classes'
 $appBase = "$base\\Applications\\QuillPad.exe"
+$capBase = 'HKCU:\\Software\\QuillPad\\Capabilities\\FileAssociations'
+$backupBase = 'HKCU:\\Software\\QuillPad\\AssocBackup'
 $on = ${onFlag}
 
 function Ensure-Key([string]$p) {
@@ -1509,75 +1726,390 @@ function Set-Def([string]$p, [string]$v) {
   Ensure-Key $p
   Set-ItemProperty -Path $p -Name '(default)' -Value $v
 }
+# A default value has no name, so it can only be removed via RegistryKey.DeleteValue(''):
+#   - Remove-ItemProperty -Name '(default)' throws PSArgumentException (no such property)
+#   - the key from Get-Item is a read-only handle; DeleteValue on it throws UnauthorizedAccessException
+# hence OpenSubKey(..., $true) to get a writable handle first.
+function Remove-Def([string]$sub) {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
+  if ($rk) { $rk.DeleteValue('', $false); $rk.Close() }
+}
+# Idempotent backup of "what the association looked like before we took it over".
+# Contract shared with build/installer.nsh (QP_ASSOC_DEFAULT):
+#   PrevDefault / PrevUserChoiceProgId (String), HasPrevDefault (DWORD 0/1),
+#   BackedUp (String "1"). An existing BackedUp marker is never overwritten.
+function Backup-Ext([string]$e) {
+  $bk = "$backupBase\\$e"
+  if (Test-Path $bk) {
+    $p = Get-ItemProperty -LiteralPath $bk
+    if ([string]$p.BackedUp -eq '1') { return }
+  }
+  Ensure-Key $bk
+  $ck = "$base\\$e"
+  $has = $false
+  $def = ''
+  if (Test-Path $ck) {
+    $it = Get-Item -LiteralPath $ck
+    $has = @($it.GetValueNames()) -contains ''
+    if ($has) { $def = [string]$it.GetValue('') }
+  }
+  $uc = ''
+  $uk = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$e\\UserChoice"
+  if (Test-Path $uk) { $uc = [string](Get-ItemProperty -LiteralPath $uk).ProgId }
+  New-ItemProperty -Path $bk -Name 'PrevDefault' -Value $def -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $bk -Name 'PrevUserChoiceProgId' -Value $uc -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $bk -Name 'HasPrevDefault' -Value ([int]$has) -PropertyType DWord -Force | Out-Null
+  New-ItemProperty -Path $bk -Name 'BackedUp' -Value '1' -PropertyType String -Force | Out-Null
+}
+# Put the association back the way the backup says it was. "No previous value"
+# must delete the value (so HKCR falls back to HKLM), NOT write an empty string
+# (which would keep shadowing HKLM).
+function Restore-Ext([string]$e) {
+  $bk = "$backupBase\\$e"
+  $hasBackup = $false
+  $prevDefault = ''
+  $hasPrev = $false
+  if (Test-Path $bk) {
+    $p = Get-ItemProperty -LiteralPath $bk
+    if ([string]$p.BackedUp -eq '1') {
+      $hasBackup = $true
+      $prevDefault = [string]$p.PrevDefault
+      $hasPrev = ([int]$p.HasPrevDefault -eq 1)
+    }
+  }
+  if ($hasBackup -and $hasPrev) {
+    Set-Def "$base\\$e" $prevDefault
+    return
+  }
+  Remove-Def "Software\\Classes\\$e"
+}
 
 # ProgID + "Open with" identity. The installer already wrote these on installed
 # machines; a portable copy relies on this branch to register them.
-Set-Def "$base\\$progId" ${psq(typeName)}
-Set-ItemProperty -Path "$base\\$progId" -Name 'FriendlyTypeName' -Value ${psq(typeName)}
+Set-Def "$base\\$progId" ${psQuote(typeName)}
+Set-ItemProperty -Path "$base\\$progId" -Name 'FriendlyTypeName' -Value ${psQuote(typeName)}
 Set-Def "$base\\$progId\\DefaultIcon" ($exe + ',0')
-Set-Def "$base\\$progId\\shell\\open" ${psq(openVerb)}
+Set-Def "$base\\$progId\\shell\\open" ${psQuote(openVerb)}
 Set-Def "$base\\$progId\\shell\\open\\command" ('"' + $exe + '" "%1"')
 
 Ensure-Key $appBase
 Set-ItemProperty -Path $appBase -Name 'FriendlyAppName' -Value 'QuillPad'
 Set-Def "$appBase\\DefaultIcon" ($exe + ',0')
-Set-Def "$appBase\\shell\\open" ${psq(openVerb)}
+Set-Def "$appBase\\shell\\open" ${psQuote(openVerb)}
 Set-Def "$appBase\\shell\\open\\command" ('"' + $exe + '" "%1"')
 
 # Capabilities: makes QuillPad appear under Settings > Apps > Default apps.
-Ensure-Key "HKCU:\\Software\\QuillPad\\Capabilities\\FileAssociations"
-Set-ItemProperty -Path "HKCU:\\Software\\QuillPad\\Capabilities" -Name 'ApplicationName' -Value 'QuillPad'
-Set-ItemProperty -Path "HKCU:\\Software\\QuillPad\\Capabilities" -Name 'ApplicationDescription' -Value ${psq(appDesc)}
-Set-ItemProperty -Path "HKCU:\\Software\\QuillPad\\Capabilities" -Name 'ApplicationIcon' -Value ($exe + ',0')
+Ensure-Key $capBase
+Set-ItemProperty -Path 'HKCU:\\Software\\QuillPad\\Capabilities' -Name 'ApplicationName' -Value 'QuillPad'
+Set-ItemProperty -Path 'HKCU:\\Software\\QuillPad\\Capabilities' -Name 'ApplicationDescription' -Value ${psQuote(appDesc)}
+Set-ItemProperty -Path 'HKCU:\\Software\\QuillPad\\Capabilities' -Name 'ApplicationIcon' -Value ($exe + ',0')
 Ensure-Key 'HKCU:\\Software\\RegisteredApplications'
 Set-ItemProperty -Path 'HKCU:\\Software\\RegisteredApplications' -Name 'QuillPad' -Value 'Software\\QuillPad\\Capabilities'
 
 $done = @()
+$skipped = @()
+$protectedExts = @()
 foreach ($e in @(${list})) {
   $ck = "$base\\$e"
   $uk = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$e\\UserChoice"
+  $uc = ''
+  if (Test-Path $uk) { $uc = [string](Get-ItemProperty -LiteralPath $uk).ProgId }
+
   if ($on) {
-    Set-Def $ck $progId
-    # UserChoice is hash-protected: it cannot be rewritten, only removed so that
-    # Windows falls back to the default value set above.
-    if (Test-Path $uk) { Remove-Item $uk -Recurse -Force }
+    if ($uc -ne '' -and $uc -ne $progId) {
+      # The user explicitly picked another program. UserChoice wins over the
+      # class default and cannot be rebuilt once deleted, so we touch nothing.
+      $skipped += $e
+      $protectedExts += $e
+    } else {
+      Backup-Ext $e
+      Set-Def $ck $progId
+      $done += $e
+    }
+    # Registering in the "Open with" list is always legitimate, even for a
+    # protected extension: it never changes what a double-click does.
     Ensure-Key "$ck\\OpenWithProgids"
     New-ItemProperty -Path "$ck\\OpenWithProgids" -Name $progId -Value '' -PropertyType String -Force | Out-Null
     Ensure-Key "$appBase\\SupportedTypes"
     New-ItemProperty -Path "$appBase\\SupportedTypes" -Name $e -Value '' -PropertyType String -Force | Out-Null
-    Set-ItemProperty -Path "HKCU:\\Software\\QuillPad\\Capabilities\\FileAssociations" -Name $e -Value $progId
+    Set-ItemProperty -Path $capBase -Name $e -Value $progId
   } else {
     $def = ''
     if (Test-Path $ck) { $def = [string](Get-Item -LiteralPath $ck).GetValue('') }
-    # A default value has no name, so it can only be removed via RegistryKey.DeleteValue(''):
-    #   - Remove-ItemProperty -Name '(default)' throws PSArgumentException (no such property)
-    #   - the key from Get-Item is a read-only handle; DeleteValue on it throws UnauthorizedAccessException
-    # hence OpenSubKey(..., $true) to get a writable handle first.
     if ($def -eq $progId) {
-      $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\\Classes\\$e", $true)
-      if ($rk) { $rk.DeleteValue('', $false); $rk.Close() }
+      Restore-Ext $e
+      # Drop the backup so a later re-enable captures the state afresh.
+      Remove-Item -Path "$backupBase\\$e" -Recurse -Force -ErrorAction SilentlyContinue
+      $done += $e
+    } else {
+      $skipped += $e
     }
     Remove-ItemProperty -Path "$ck\\OpenWithProgids" -Name $progId -Force -ErrorAction SilentlyContinue
-    if (Test-Path $uk) {
-      $uc = [string](Get-ItemProperty -LiteralPath $uk).ProgId
-      if ($uc -eq $progId) { Remove-Item $uk -Recurse -Force }
+    Remove-ItemProperty -Path "$appBase\\SupportedTypes" -Name $e -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $capBase -Name $e -Force -ErrorAction SilentlyContinue
+    if ($uc -eq $progId) {
+      # Only ever revoke a UserChoice that points at US, and only because the
+      # user just asked to un-associate. One pointing elsewhere is untouchable.
+      Remove-Item $uk -Recurse -Force
     }
-    Remove-ItemProperty -Path "HKCU:\\Software\\QuillPad\\Capabilities\\FileAssociations" -Name $e -Force -ErrorAction SilentlyContinue
   }
-  $done += $e
 }
 
-@{ ok = $true; count = $done.Count; target = $exe } | ConvertTo-Json -Compress
+@{ ok = $true; count = $done.Count; target = $exe; skipped = @($skipped); protectedCount = $protectedExts.Count } | ConvertTo-Json -Compress
 `;
   const res = await runPowerShell(script);
   if (!res.ok) return { ok: false, code: 'EPS', error: res.error };
   const text = String(res.stdout || '').trim();
   try {
     const data = JSON.parse(text.split('\n').pop() || '{}');
-    return { ok: data.ok !== false, count: Number(data.count) || exts.length, target: data.target || exe };
+    return {
+      ok: data.ok !== false,
+      on,
+      count: Number(data.count) || 0,
+      target: data.target || exe,
+      skipped: asStringArray(data.skipped),
+      protectedCount: Number(data.protectedCount) || 0,
+      dropped,
+    };
   } catch {
-    return { ok: true, count: exts.length, target: exe };
+    return { ok: true, on, count: 0, target: exe, skipped: [], protectedCount: 0, dropped };
   }
+});
+
+/* ------------------------------------------------------------------ qp:assoc-audit
+ *
+ * 纯只读体检：找出被 v1.0.3–v1.0.6 错误接管的扩展名（hijacked），并分成三类：
+ *   · 会被自动修好（不在任何附加列表里）；
+ *   · needsManual    —— 真正无法自动修复：UserChoice 指向我们自己；
+ *   · becomesUnknown —— 修好后该类型**没有任何默认程序**（系统原生状态，不是损坏）。
+ * 不写注册表，开发模式下也能跑。
+ */
+ipcMain.handle('qp:assoc-audit', async () => {
+  const list = ASSOC_ALL.map(psQuote).join(',');
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+$progId = '${ASSOC_PROGID}'
+$base = 'HKCU:\\Software\\Classes'
+$items = @()
+${psReadAssocState(list)}
+@{ items = @($items); progId = $progId } | ConvertTo-Json -Compress -Depth 4
+`;
+  const res = await runPowerShell(script);
+  if (!res.ok) return { ok: false, code: 'EPS', error: res.error };
+  let data;
+  try {
+    data = JSON.parse(String(res.stdout || '').trim() || '{}');
+  } catch {
+    return { ok: false, code: 'EPARSE', error: String(res.stdout || '').slice(0, 200) };
+  }
+  const raw = Array.isArray(data.items) ? data.items : [];
+  const items = raw.map((it) => {
+    const ext = String(it.ext || '');
+    const kind = ASSOC_DEFAULTABLE_SET.has(ext)
+      ? 'defaultable'
+      : ASSOC_OPENWITH_ONLY_SET.has(ext)
+        ? 'openwith'
+        : 'unknown';
+    const def = String(it.def || '');
+    const userChoice = String(it.userChoice || '');
+    // hijacked：危险类型被我们写成了默认 ProgID —— 这正是 .cmd 双击不执行的成因。
+    const hijacked = kind === 'openwith' && def === ASSOC_PROGID;
+    // needsManual：**只有一种**情况 —— UserChoice 指向我们自己。它优先于类默认值
+    // 且带哈希校验，我们永不删它，只能由用户在「设置 → 应用 → 默认应用」里改回去。
+    const needsManual = hijacked && userChoice === ASSOC_PROGID;
+    // becomesUnknown：修复后该类型将**没有任何默认程序**，双击会弹「选择打开方式」。
+    // 这不是「被删坏了」，而是**系统原生状态** —— 本机实测 .mjs/.cjs/.py/.php/.rb/
+    // .lua/.bash/.zsh/.ps1 在 HKLM 下根本没有默认值，也没有 UserChoice，一台没装
+    // Python 的 Windows 双击 .py 本来就是弹「选择打开方式」。删掉我们写的 HKCU
+    // 默认值 = 恢复原生。判定与 qp:assoc-repair 完全一致：
+    //   修复后 HKCU 侧「无值或空串」（还原成备份里的空串也算）且 HKLM 无默认值。
+    const afterValue =
+      it.hasBackup && it.hasPrevDefault ? String(it.prevDefault || '') : null;
+    const becomesUnknown =
+      hijacked &&
+      userChoice === '' &&
+      !it.hasHklmDefault &&
+      (afterValue === null || afterValue === '');
+    return {
+      ext,
+      kind,
+      def,
+      userChoice,
+      userChoiceLatestExists: Boolean(it.userChoiceLatestExists),
+      defSource: String(it.defSource || 'none'),
+      protected: Boolean(it.protected),
+      hklmDef: String(it.hklmDef || ''),
+      hasHkcuDefault: Boolean(it.hasHkcuDefault),
+      hasHklmDefault: Boolean(it.hasHklmDefault),
+      hasBackup: Boolean(it.hasBackup),
+      prevDefault: String(it.prevDefault || ''),
+      prevUserChoice: String(it.prevUserChoice || ''),
+      hasPrevDefault: Boolean(it.hasPrevDefault),
+      repairedAt: String(it.repairedAt || ''),
+      hijacked,
+      needsManual,
+      becomesUnknown,
+    };
+  });
+  return {
+    ok: true,
+    progId: ASSOC_PROGID,
+    items,
+    hijacked: items.filter((i) => i.hijacked).map((i) => i.ext),
+    needsManual: items.filter((i) => i.needsManual).map((i) => i.ext),
+    becomesUnknown: items.filter((i) => i.becomesUnknown).map((i) => i.ext),
+  };
+});
+
+/* ------------------------------------------------------------------ qp:assoc-repair
+ *
+ * 存量修复：把被旧版本错误接管的 openwith-only 类型还原回原生状态。
+ *
+ * **只允许做三件事**：
+ *   1. 删除 / 还原 HKCU\Software\Classes\.ext 的默认值 —— 且必须三个条件同时成立：
+ *        a) 扩展名在 ASSOC_OPENWITH_ONLY 里（只有这 18 个在修复范围内）；
+ *        b) 当前默认值确实是 QuillPad.TextFile（不是我们写的绝不碰）；
+ *        c) UserChoice 为空（指向别的程序时默认值本就被遮蔽，删不删都不影响
+ *           双击行为，且不该替用户做决定；指向我们自己时走 needsManual）。
+ *   2. 按备份还原：HasPrevDefault=1 → 写回 PrevDefault；否则只删值。
+ *   3. 在 AssocBackup\.ext 下写一个 RepairedAt 时间戳。
+ *
+ * **绝不允许**：写新的默认值、写 / 删 UserChoice、写 / 删 UserChoiceLatest、
+ * 改 HKLM、动 OpenWithProgids / SupportedTypes / Capabilities。
+ *
+ * 为什么「删掉 HKCU 默认值」就够：HKEY_CLASSES_ROOT 是 HKLM\Software\Classes 与
+ * HKCU\Software\Classes 的合并视图，HKCU 覆盖 HKLM。删掉我们的值之后 HKCR 会
+ * 回落到 HKLM 的原生关联 —— .bat / .cmd 回到 cmdfile / batfile，其
+ * shell\open\command = "%1" %*，双击恢复执行，「以管理员身份运行」（runas 动词）
+ * 也一并回来。
+ *
+ * 那些 HKLM 下**本来就没有默认值**的类型（.mjs .cjs .py .php .rb .lua .bash
+ * .zsh .ps1）修完之后会变成「没有默认程序」，双击弹「选择打开方式」—— 这就是
+ * 它们的**系统原生状态**，不是被删坏了：一台没装 Python 的 Windows 双击 .py
+ * 本来就是这个结果。所以它们照常进 `repaired`，并额外出现在 `becomesUnknown`
+ * 里供界面如实告知。**不把它们留在「已接管」状态** —— 用户的要求就是「QuillPad
+ * 关联文件不要变成接管后的状态」。
+ *
+ * dryRun=true 时注册表零变化，只返回「会做什么」。
+ */
+ipcMain.handle('qp:assoc-repair', async (_event, payload) => {
+  const dryRun = Boolean(payload && payload.dryRun);
+  const requested = payload && payload.exts;
+  const { exts, dropped } = normalizeAssocExts(
+    Array.isArray(requested) && requested.length ? requested : ASSOC_OPENWITH_ONLY,
+    ASSOC_OPENWITH_ONLY_SET,
+  );
+  if (!exts.length) {
+    return {
+      ok: false,
+      code: 'ENOTALLOWED',
+      dropped,
+      error: t('没有可修复的扩展名', 'No extensions to repair'),
+    };
+  }
+  const list = exts.map(psQuote).join(',');
+  const dryFlag = dryRun ? '$true' : '$false';
+  const script = `
+$ErrorActionPreference = 'Stop'
+$progId = '${ASSOC_PROGID}'
+$base = 'HKCU:\\Software\\Classes'
+$backupBase = 'HKCU:\\Software\\QuillPad\\AssocBackup'
+$dryRun = ${dryFlag}
+
+function Ensure-Key([string]$p) {
+  if (-not (Test-Path $p)) { New-Item -Path $p -Force | Out-Null }
+}
+function Set-Def([string]$p, [string]$v) {
+  Ensure-Key $p
+  Set-ItemProperty -Path $p -Name '(default)' -Value $v
+}
+function Remove-Def([string]$sub) {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $true)
+  if ($rk) { $rk.DeleteValue('', $false); $rk.Close() }
+}
+
+$repaired = @()
+$skipped = @()
+$needsManual = @()
+$becomesUnknown = @()
+foreach ($e in @(${list})) {
+  $ck = "$base\\$e"
+  $uk = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$e\\UserChoice"
+  $bk = "$backupBase\\$e"
+  $lk = "HKLM:\\Software\\Classes\\$e"
+
+  $def = ''
+  if (Test-Path $ck) { $def = [string](Get-Item -LiteralPath $ck).GetValue('') }
+  if ($def -ne $progId) { $skipped += $e; continue }
+
+  $uc = ''
+  if (Test-Path $uk) { $uc = [string](Get-ItemProperty -LiteralPath $uk).ProgId }
+  if ($uc -eq $progId) {
+    # UserChoice points at us: it wins over the class default and we never delete
+    # it, so the user has to switch back in Settings > Apps > Default apps.
+    $needsManual += $e
+    continue
+  }
+  if ($uc -ne '') { $skipped += $e; continue }
+
+  $hasBackup = $false
+  $prevDefault = ''
+  $hasPrev = $false
+  if (Test-Path $bk) {
+    $p = Get-ItemProperty -LiteralPath $bk
+    if ([string]$p.BackedUp -eq '1') {
+      $hasBackup = $true
+      $prevDefault = [string]$p.PrevDefault
+      $hasPrev = ([int]$p.HasPrevDefault -eq 1)
+    }
+  }
+
+  # Read-only probe: does HKLM own a native default for this extension? Same
+  # name-list trick as psReadAssocState (GetValue('') cannot tell "missing"
+  # from "empty string"). Never written to.
+  $hasLmDef = $false
+  if (Test-Path $lk) {
+    $lkItem = Get-Item -LiteralPath $lk
+    $hasLmDef = @($lkItem.GetValueNames()) -contains ''
+  }
+
+  # What the HKCU side will look like afterwards: either the backed-up value
+  # comes back, or the value is removed entirely.
+  $afterHasValue = ($hasBackup -and $hasPrev)
+  $afterValue = if ($afterHasValue) { $prevDefault } else { '' }
+
+  if (-not $dryRun) {
+    if ($afterHasValue) { Set-Def $ck $prevDefault } else { Remove-Def "Software\\Classes\\$e" }
+    Ensure-Key $bk
+    New-ItemProperty -Path $bk -Name 'RepairedAt' -Value (Get-Date).ToString('o') -PropertyType String -Force | Out-Null
+  }
+  $repaired += $e
+  if ((-not $hasLmDef) -and ((-not $afterHasValue) -or ($afterValue -eq ''))) {
+    # No default program afterwards. That is the NATIVE state for these types
+    # (HKLM has no default and no UserChoice exists), not a broken one.
+    $becomesUnknown += $e
+  }
+}
+
+@{ ok = $true; repaired = @($repaired); skipped = @($skipped); needsManual = @($needsManual); becomesUnknown = @($becomesUnknown) } | ConvertTo-Json -Compress
+`;
+  const res = await runPowerShell(script);
+  if (!res.ok) return { ok: false, code: 'EPS', error: res.error };
+  let data;
+  try {
+    data = JSON.parse(String(res.stdout || '').trim().split('\n').pop() || '{}');
+  } catch {
+    return { ok: false, code: 'EPARSE', error: String(res.stdout || '').slice(0, 200) };
+  }
+  return {
+    ok: data.ok !== false,
+    dryRun,
+    repaired: asStringArray(data.repaired),
+    skipped: asStringArray(data.skipped),
+    needsManual: asStringArray(data.needsManual),
+    becomesUnknown: asStringArray(data.becomesUnknown),
+    dropped,
+  };
 });
 
 ipcMain.handle('qp:open-default-apps', async () => {

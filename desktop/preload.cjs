@@ -193,6 +193,21 @@ contextBridge.exposeInMainWorld('quillpadDesktop', {
    */
   assocApply: (payload) => ipcRenderer.invoke('qp:assoc-apply', payload || {}),
   /**
+   * 只读体检：找出被旧版本（v1.0.3–v1.0.6）错误接管的扩展名。
+   * 纯读，不写注册表。
+   * @return {Promise<{ok: boolean, progId?: string, items?: Array<object>,
+   *                   hijacked?: string[], needsManual?: string[], code?: string, error?: string}>}
+   */
+  assocAudit: () => ipcRenderer.invoke('qp:assoc-audit'),
+  /**
+   * 修复被旧版本错误接管的扩展名（还原成系统原生关联）。
+   * `dryRun: true` 时注册表零变化，只返回「会做什么」。
+   * @param {{exts?: string[], dryRun?: boolean}} [payload]
+   * @return {Promise<{ok: boolean, dryRun?: boolean, repaired?: string[], skipped?: string[],
+   *                   needsManual?: string[], dropped?: string[], code?: string, error?: string}>}
+   */
+  assocRepair: (payload) => ipcRenderer.invoke('qp:assoc-repair', payload || {}),
+  /**
    * 打开 Windows「设置 → 默认应用」。
    * @return {Promise<{ok: boolean, url?: string, code?: string, error?: string}>}
    */

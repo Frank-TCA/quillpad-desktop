@@ -13,6 +13,14 @@ import { LICENSE_WHITELIST, validateManifest, staticScan, satisfies } from '../s
 import { APP_VERSION } from '../src/core/version.js';
 import { PLUGIN_ERROR_CODES } from '../src/core/plugins/errors.js';
 import { EXPECTED_NOTICE, NOTICE_KEYWORDS } from '../src/core/plugins/notice.js';
+import {
+  ASSOC_PROGID,
+  assocGroups,
+  assocAllExts,
+  assocDefaultableExts,
+  assocOpenWithOnlyExts,
+  assocExtKind,
+} from '../src/core/associations.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const results = [];
@@ -200,6 +208,74 @@ check(
   NOTICE_KEYWORDS.join('/'),
 );
 check('构建后 public 数据文件均在', existsSync(path.join(root, 'public', 'plugins', 'catalog.json')) && existsSync(path.join(root, 'public', 'npp-compat.json')), '');
+
+/*
+ * S13 · 文件关联分组的不变量（唯一出处 src/core/associations.js）
+ *
+ * 与 scripts/uninstall-check.mjs 的 S1–S12 互补：那边盯 NSIS 与 main.cjs 两份
+ * 副本，这边直接跑 ESM 真值，验证导出符号齐全且数量 / 交集 / 并集没漂。
+ * 期望数量写死在这里，不从被测文件推导 —— 两处一起改错也抓得到。
+ */
+{
+  const EXPECTED_DEFAULTABLE_COUNT = 32;
+  const EXPECTED_OPENWITH_COUNT = 18;
+  const EXPECTED_ALL_COUNT = 50;
+
+  check('S13 associations.js 导出符号齐全', [
+    ASSOC_PROGID,
+    assocGroups,
+    assocAllExts,
+    assocDefaultableExts,
+    assocOpenWithOnlyExts,
+    assocExtKind,
+  ].every((v) => v !== undefined && v !== null), '');
+
+  const groups = assocGroups();
+  const defaultable = assocDefaultableExts();
+  const openWith = assocOpenWithOnlyExts();
+  const all = assocAllExts();
+
+  check('S13 ASSOC_PROGID 为 QuillPad.TextFile', ASSOC_PROGID === 'QuillPad.TextFile', ASSOC_PROGID);
+  check('S13 分组恰好四组（markdown / plain / code / config）', groups.length === 4, groups.map((g) => g.id).join(','));
+  check(
+    `S13 defaultable 恰好 ${EXPECTED_DEFAULTABLE_COUNT} 个`,
+    defaultable.length === EXPECTED_DEFAULTABLE_COUNT,
+    `${defaultable.length} 个`,
+  );
+  check(
+    `S13 openWithOnly 恰好 ${EXPECTED_OPENWITH_COUNT} 个`,
+    openWith.length === EXPECTED_OPENWITH_COUNT,
+    `${openWith.length} 个`,
+  );
+  const overlap = defaultable.filter((e) => openWith.includes(e));
+  check('S13 defaultable ∩ openWithOnly 为空', overlap.length === 0, overlap.length ? `!!! 交集: ${overlap.join(' ')}` : '无交集');
+  check(
+    `S13 并集恰好 ${EXPECTED_ALL_COUNT} 个且与 assocAllExts() 一致`,
+    all.length === EXPECTED_ALL_COUNT &&
+      JSON.stringify([...all].sort()) === JSON.stringify([...defaultable, ...openWith].sort()),
+    `${all.length} 个`,
+  );
+  check(
+    'S13 每组都有 defaultable / openWithOnly / notes，且不再暴露 exts 兼容字段',
+    groups.every(
+      (g) =>
+        Array.isArray(g.defaultable) &&
+        Array.isArray(g.openWithOnly) &&
+        g.notes &&
+        typeof g.notes === 'object' &&
+        !('exts' in g),
+    ),
+    '',
+  );
+  check(
+    'S13 assocExtKind 三态正确（大小写 / 缺前导点均容忍）',
+    assocExtKind('.md') === 'defaultable' &&
+      assocExtKind('JS') === 'openwith' &&
+      assocExtKind('.exe') === 'unknown' &&
+      assocExtKind('') === 'unknown',
+    '',
+  );
+}
 
 const passed = results.filter((r) => r.ok).length;
 console.log(`\n===== data-check 结果 =====\n通过 ${passed}/${results.length}`);

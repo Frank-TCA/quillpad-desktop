@@ -1733,11 +1733,11 @@ select.text-input {
   color: var(--text-faint);
 }
 
-.qp-assoc__state[data-state='all'] {
+.qp-assoc__state[data-assoc-state='all'] {
   color: var(--success);
 }
 
-.qp-assoc__state[data-state='some'] {
+.qp-assoc__state[data-assoc-state='some'] {
   color: var(--warning);
 }
 
@@ -1754,4 +1754,59 @@ select.text-input {
 
 .qp-assoc__sysbtn {
   margin-top: 10px;
+}
+
+/* 「只进打开方式」的只读灰字行：结构上不可勾选，永不接管默认程序 */
+.qp-assoc__openwith {
+  margin: 0 0 6px 26px;
+  padding: 2px 8px 6px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text-faint);
+}
+
+.qp-assoc__owlabel {
+  margin-right: 2px;
+}
+
+.qp-assoc__owext {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.qp-assoc__owwhy {
+  color: var(--text-faint);
+}
+
+/* 第三种状态：Windows 记录了用户自己的选择，QuillPad 不覆盖也不删除 */
+.qp-assoc__state[data-assoc-state='protected'] {
+  color: var(--warning);
+  min-width: 0;
+}
+
+.qp-assoc__golink {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.qp-assoc__hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-faint);
+}
+
+.qp-assoc__repairbtn {
+  margin-top: 6px;
+}
+
+.qp-assoc__manual {
+  margin: 4px 0 0 18px;
+  padding: 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--text-dim);
 }

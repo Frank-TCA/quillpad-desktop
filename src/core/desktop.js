@@ -372,6 +372,42 @@ export function assocApply(exts, on = true) {
   return call('assocApply', { exts: Array.isArray(exts) ? exts : [], on: !!on });
 }
 
+/** 能否体检 / 修复被旧版本接管的类型（需要主进程的两条新 IPC）。 */
+export function canRepairAssociations() {
+  return has('assocAudit') && has('assocRepair');
+}
+
+/**
+ * 只读体检：找出被旧版本（v1.0.3–v1.0.6）错误接管的扩展名。
+ *
+ * 纯读，不写注册表。返回的 `hijacked` 是被接管成 QuillPad 的危险类型
+ * （双击本该执行 / 渲染的），`needsManual` 是自动修复做不到的类型。
+ *
+ * @return {Promise<{ok: boolean, progId?: string, items?: Array<object>,
+ *                   hijacked?: string[], needsManual?: string[], code?: string, error?: string}>}
+ */
+export function assocAudit() {
+  return call('assocAudit');
+}
+
+/**
+ * 修复被旧版本错误接管的扩展名（还原成系统原生关联）。
+ *
+ * **必须由用户显式确认后才调用** —— 它会改注册表。`dryRun: true` 时
+ * 注册表零变化，只返回「会做什么」，可以先预览。
+ *
+ * @param {{exts?: string[], dryRun?: boolean}} [payload] exts 缺省 = 全部 18 个危险类型
+ * @return {Promise<{ok: boolean, dryRun?: boolean, repaired?: string[], skipped?: string[],
+ *                   needsManual?: string[], dropped?: string[], code?: string, error?: string}>}
+ */
+export function assocRepair(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  /** @type {{exts?: string[], dryRun: boolean}} */
+  const out = { dryRun: !!p.dryRun };
+  if (Array.isArray(p.exts)) out.exts = p.exts;
+  return call('assocRepair', out);
+}
+
 /**
  * 打开 Windows「设置 → 默认应用」。
  * @return {Promise<{ok: boolean, url?: string, code?: string, error?: string}>}

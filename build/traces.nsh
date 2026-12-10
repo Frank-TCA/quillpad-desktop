@@ -401,6 +401,10 @@
   !insertmacro QP_REGKEY HKCU "Software\Classes\Applications\${QP_APP_EXE}"
   !insertmacro QP_REGKEY HKCU "Software\Classes\*\shell\QuillPad"
   !insertmacro QP_REGKEY HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\${QP_APP_EXE}"
+  ; 整键删除 Software\QuillPad —— Capabilities 与安装端写的 AssocBackup 备份
+  ; （Software\QuillPad\AssocBackup\.ext）都挂在这下面，随它一起清干净，
+  ; 不需要单独列。**新增任何 QuillPad 私有注册表项时请挂到这个键下**，
+  ; 否则卸载会漏。
   !insertmacro QP_REGKEY HKCU "${QP_APP_KEY}"
   !insertmacro QP_REGKEY HKCU "Software\${QP_APP_EXE}"
   ; 「设置 → 默认应用」里那条 QuillPad 记录（能力注册见 installer.nsh）
@@ -416,8 +420,27 @@
 ; 扩展名清单：安装端注册、卸载端清理都用这一份，谁也别想偷偷加一个。
 ;
 ; 按「文件关联页上的勾选项」分成四组（Markdown / 纯文本 / 代码 / 配置与数据），
-; 装机时用户勾哪组就哪组设为默认打开方式。QP_EACH_EXT 是四组的并集，卸载端
-; 只认它 —— 勾没勾过都要清，否则漏掉的那几个会指向已经不存在的 exe。
+; 外加一组**永不接管**的 QP_EXTS_OPENWITH_ONLY。结构与不变量：
+;
+;   QP_EXTS_MARKDOWN / _PLAIN / _CODE / _CONFIG   = 「可设为默认」的四组，合计 32 个
+;   QP_EXTS_OPENWITH_ONLY                         = 「只进打开方式」，18 个
+;   两者交集为空；并集 50 个（QP_EACH_EXT 的展开结果，与历史版本一致）
+;
+;   QP_EACH_EXT         = 四组 + OPENWITH_ONLY，展开 50 个。
+;                         「打开方式」注册（QP_ASSOC_EXT）、能力注册与卸载端清理
+;                         用它 —— 勾没勾过都要清，否则漏掉的那几个会指向不存在的 exe。
+;   QP_EACH_DEFAULTABLE = 只展开四组，32 个。
+;                         **安装端所有「设为默认」的调用必须且只能经过它。**
+;
+; 为什么 openwith-only 不能设为默认：把 HKCU\Software\Classes\.ext 的默认值写成
+; 我们的 ProgID 会遮蔽 HKLM 的原生关联（HKEY_CLASSES_ROOT 是合并视图，HKCU 覆盖
+; HKLM）。`.bat` / `.cmd` 的原生关联是 cmdfile / batfile，其 shell\open\command
+; 是 "%1" %* —— 双击即执行；接管后变成 QuillPad 编辑，脚本再也跑不起来，
+; 「以管理员身份运行」动词也一并消失。`.js` 原生是 JSFile → WScript.exe，
+; `.sh` 是 sh_auto_file → git-bash.exe，`.ts` 会和 MPEG-TS 视频撞名。
+;
+; 对应的 UI 侧定义在 src/core/associations.js（assocGroups() 的 defaultable /
+; openWithOnly）。两处必须同步，scripts/uninstall-check.mjs 的 S1–S4 会静态校验。
 !macro QP_EXTS_MARKDOWN CALLER
   !insertmacro ${CALLER} ".md"
   !insertmacro ${CALLER} ".markdown"
@@ -429,19 +452,12 @@
 !macroend
 
 !macro QP_EXTS_CODE CALLER
-  !insertmacro ${CALLER} ".js"
-  !insertmacro ${CALLER} ".mjs"
-  !insertmacro ${CALLER} ".cjs"
   !insertmacro ${CALLER} ".jsx"
-  !insertmacro ${CALLER} ".ts"
   !insertmacro ${CALLER} ".tsx"
-  !insertmacro ${CALLER} ".html"
-  !insertmacro ${CALLER} ".htm"
   !insertmacro ${CALLER} ".css"
   !insertmacro ${CALLER} ".scss"
   !insertmacro ${CALLER} ".less"
   !insertmacro ${CALLER} ".vue"
-  !insertmacro ${CALLER} ".py"
   !insertmacro ${CALLER} ".java"
   !insertmacro ${CALLER} ".c"
   !insertmacro ${CALLER} ".h"
@@ -450,6 +466,36 @@
   !insertmacro ${CALLER} ".cs"
   !insertmacro ${CALLER} ".go"
   !insertmacro ${CALLER} ".rs"
+  !insertmacro ${CALLER} ".sql"
+!macroend
+
+!macro QP_EXTS_CONFIG CALLER
+  !insertmacro ${CALLER} ".json"
+  !insertmacro ${CALLER} ".jsonc"
+  !insertmacro ${CALLER} ".xml"
+  !insertmacro ${CALLER} ".yml"
+  !insertmacro ${CALLER} ".yaml"
+  !insertmacro ${CALLER} ".toml"
+  !insertmacro ${CALLER} ".ini"
+  !insertmacro ${CALLER} ".cfg"
+  !insertmacro ${CALLER} ".conf"
+  !insertmacro ${CALLER} ".properties"
+  !insertmacro ${CALLER} ".env"
+  !insertmacro ${CALLER} ".tex"
+  !insertmacro ${CALLER} ".rst"
+!macroend
+
+; 永不接管默认关联的 18 个：只进「打开方式」候选列表。
+; 与四组宏的顺序保持一致（code 组的 16 个在前，config 组的 2 个在后），
+; 便于和 src/core/associations.js 逐项对照。
+!macro QP_EXTS_OPENWITH_ONLY CALLER
+  !insertmacro ${CALLER} ".js"
+  !insertmacro ${CALLER} ".mjs"
+  !insertmacro ${CALLER} ".cjs"
+  !insertmacro ${CALLER} ".ts"
+  !insertmacro ${CALLER} ".html"
+  !insertmacro ${CALLER} ".htm"
+  !insertmacro ${CALLER} ".py"
   !insertmacro ${CALLER} ".php"
   !insertmacro ${CALLER} ".rb"
   !insertmacro ${CALLER} ".lua"
@@ -459,28 +505,24 @@
   !insertmacro ${CALLER} ".bat"
   !insertmacro ${CALLER} ".cmd"
   !insertmacro ${CALLER} ".ps1"
-  !insertmacro ${CALLER} ".sql"
-!macroend
-
-!macro QP_EXTS_CONFIG CALLER
-  !insertmacro ${CALLER} ".json"
-  !insertmacro ${CALLER} ".jsonc"
-  !insertmacro ${CALLER} ".xml"
   !insertmacro ${CALLER} ".svg"
-  !insertmacro ${CALLER} ".yml"
-  !insertmacro ${CALLER} ".yaml"
-  !insertmacro ${CALLER} ".toml"
-  !insertmacro ${CALLER} ".ini"
-  !insertmacro ${CALLER} ".cfg"
-  !insertmacro ${CALLER} ".conf"
-  !insertmacro ${CALLER} ".properties"
-  !insertmacro ${CALLER} ".env"
   !insertmacro ${CALLER} ".csv"
-  !insertmacro ${CALLER} ".tex"
-  !insertmacro ${CALLER} ".rst"
 !macroend
 
+; 全部 50 个（「打开方式」注册 / 能力注册 / 卸载端清理）。
 !macro QP_EACH_EXT CALLER
+  !insertmacro QP_EXTS_MARKDOWN ${CALLER}
+  !insertmacro QP_EXTS_PLAIN ${CALLER}
+  !insertmacro QP_EXTS_CODE ${CALLER}
+  !insertmacro QP_EXTS_CONFIG ${CALLER}
+  !insertmacro QP_EXTS_OPENWITH_ONLY ${CALLER}
+!macroend
+
+; 只展开「可设为默认」的 32 个。
+; **安装端凡是写 HKCU\Software\Classes\.ext 默认值的宏（QP_ASSOC_DEFAULT），
+;   必须且只能经由本宏或它展开的四个组宏调用** —— 走 QP_EACH_EXT 会把 18 个
+;   openwith-only 一起接管，那正是 v1.0.3–v1.0.6 破坏 .cmd 双击执行的成因。
+!macro QP_EACH_DEFAULTABLE CALLER
   !insertmacro QP_EXTS_MARKDOWN ${CALLER}
   !insertmacro QP_EXTS_PLAIN ${CALLER}
   !insertmacro QP_EXTS_CODE ${CALLER}
@@ -490,9 +532,23 @@
 ; 「打开方式」候选列表里的一项：删值、删空的 OpenWithProgids、撤销指向我们的
 ; UserChoice、清 OpenWithList 里指向本程序的槽位。
 ;
-; 还要把「默认关联」收回来：装机时会把 HKCU\Software\Classes\.ext 的默认值写成
-; 本产品的 ProgID（用户勾了「默认用 QuillPad 打开」的类型）。卸载时只删指向
-; 自己的那一个 —— 用户后来在系统设置里改回别的程序时，那个值不是我们的，不能动。
+; 还要把「默认关联」收回来：装机（或应用内勾选）时会把 HKCU\Software\Classes\.ext
+; 的默认值写成本产品的 ProgID。卸载时只动指向自己的那一个 —— 用户后来在系统
+; 设置里改回别的程序时，那个值不是我们的，不能动。
+;
+; **优先按备份还原**。备份写在 Software\QuillPad\AssocBackup\.ext（写入方见
+; installer.nsh 的 QP_ASSOC_DEFAULT 与 desktop/main.cjs 的 Backup-Ext）：
+;   HasPrevDefault = 1 → 写回 PrevDefault（接管前有默认值）
+;   HasPrevDefault = 0 → 只删值（接管前无默认值；写空串会继续遮蔽 HKLM，必须删）
+;   没有备份          → 只删值（与历史行为一致）
+;
+; 顺序硬约束：QP_SWEEP_ASSOC 必须在 QP_SWEEP_REG_MAIN **之前**展开 —— 后者会
+; 整键删掉 Software\QuillPad，备份跟着一起没，就还原不成了。
+;
+; UserChoiceLatest 全程不碰（Win11 24H2+ 的新键，语义未验证）。
+;
+; 临时变量：$QpC = 是否有备份，$QpD = 读到的备份值。QP_STRSTR 会覆盖 $QpB/$QpC，
+; 但它只在本宏后半段（QP_PURGE_VALS_BY_DATA）才展开，两处不重叠。
 !macro QP_DROP_EXT EXT
   DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "${QP_PROGID}"
   DeleteRegKey /ifempty HKCU "Software\Classes\${EXT}\OpenWithProgids"
@@ -501,9 +557,37 @@
   ReadRegStr $QpA HKCU "Software\Classes\${EXT}" ""
   ${If} $QpA == "${QP_PROGID}"
     IntOp $QpHitVals $QpHitVals + 1
-    !insertmacro QP_LOGLINE "    默认关联 ${EXT} → 已撤销"
     ${If} $QpMode == "delete"
-      DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+      StrCpy $QpC "0"
+      ClearErrors
+      ReadRegStr $QpD HKCU "${QP_APP_KEY}\AssocBackup\${EXT}" "BackedUp"
+      ${IfNot} ${Errors}
+        ${If} $QpD == "1"
+          StrCpy $QpC "1"
+        ${EndIf}
+      ${EndIf}
+
+      ${If} $QpC == "1"
+        ClearErrors
+        ReadRegStr $QpD HKCU "${QP_APP_KEY}\AssocBackup\${EXT}" "HasPrevDefault"
+        ${If} ${Errors}
+          StrCpy $QpD "0"
+        ${EndIf}
+        ${If} $QpD == "1"
+          ClearErrors
+          ReadRegStr $QpD HKCU "${QP_APP_KEY}\AssocBackup\${EXT}" "PrevDefault"
+          WriteRegStr HKCU "Software\Classes\${EXT}" "" "$QpD"
+          !insertmacro QP_LOGLINE "    默认关联 ${EXT} → 已还原为接管前的值：$QpD"
+        ${Else}
+          DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+          !insertmacro QP_LOGLINE "    默认关联 ${EXT} → 已删除（接管前无默认值，HKCR 回落到系统原生关联）"
+        ${EndIf}
+      ${Else}
+        DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+        !insertmacro QP_LOGLINE "    默认关联 ${EXT} → 已撤销（无备份记录）"
+      ${EndIf}
+    ${Else}
+      !insertmacro QP_LOGLINE "    默认关联 ${EXT} → 待撤销"
     ${EndIf}
   ${EndIf}
 
@@ -524,14 +608,18 @@
 
 ; ------------------------------------------------------------------ 总闸
 ; 调用方只需：设 $QpMode → 调 QP_SWEEP_ALL。幂等，可先 scan 再 delete。
+;
+; **QP_SWEEP_ASSOC 必须排在 QP_SWEEP_REG_MAIN 之前**：后者整键删除
+; Software\QuillPad，而 QP_DROP_EXT 要读它下面的 AssocBackup 才能把默认关联
+; 还原成接管之前的样子。顺序反了备份就没了。
 !macro QP_SWEEP_ALL
   !insertmacro QP_SWEEP_INSTALL_DIRS
   !insertmacro QP_SWEEP_DATA_DIRS
   !insertmacro QP_SWEEP_STRAY_FILES
   !insertmacro QP_SWEEP_SHORTCUTS
   !insertmacro QP_SWEEP_EMPTY_DIRS
-  !insertmacro QP_SWEEP_REG_MAIN
   !insertmacro QP_SWEEP_ASSOC
+  !insertmacro QP_SWEEP_REG_MAIN
   !insertmacro QP_SWEEP_UNINST_ALL
 !macroend
 

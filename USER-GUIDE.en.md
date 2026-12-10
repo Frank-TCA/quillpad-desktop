@@ -63,26 +63,73 @@ QuillPad is open source under the MIT license: <https://github.com/Frank-TCA/qui
 
 Installation registers the `QuillPad.TextFile` ProgID, App Paths, `OpenWithProgids` for 50 text and code extensions, and an **Open with QuillPad** entry in the context menu of every file.
 
-**File associations are a page in the installer** (the step after choosing the install directory): four groups, all ticked by default.
+**File associations are a page in the installer** (the step after choosing the install directory). **Markdown and Plain text are ticked by default; Source code and Config & data are not** (tick them yourself if you want them taken over). **A silent install (`/S`) never takes over any default association** — it only registers the "Open with" candidates and the capability list.
 
-| Group | Extensions |
-| --- | --- |
-| Markdown documents | `.md`, `.markdown` |
-| Plain text & logs | `.txt`, `.log` |
-| Source code (31) | `.js` `.mjs` `.cjs` `.jsx` `.ts` `.tsx` `.html` `.htm` `.css` `.scss` `.less` `.vue` `.py` `.java` `.c` `.h` `.cpp` `.hpp` `.cs` `.go` `.rs` `.php` `.rb` `.lua` `.sh` `.bash` `.zsh` `.bat` `.cmd` `.ps1` `.sql` |
-| Config & data (15) | `.json` `.jsonc` `.xml` `.svg` `.yml` `.yaml` `.toml` `.ini` `.cfg` `.conf` `.properties` `.env` `.csv` `.tex` `.rst` |
+| Group | Can become the default (double-click opens QuillPad) | "Open with" only (never the default) |
+| --- | --- | --- |
+| Markdown documents | `.md` `.markdown` | — |
+| Plain text & logs | `.txt` `.log` | — |
+| Source code | `.jsx` `.tsx` `.css` `.scss` `.less` `.vue` `.java` `.c` `.h` `.cpp` `.hpp` `.cs` `.go` `.rs` `.sql` | `.js` `.mjs` `.cjs` `.ts` `.html` `.htm` `.py` `.php` `.rb` `.lua` `.sh` `.bash` `.zsh` `.bat` `.cmd` `.ps1` |
+| Config & data | `.json` `.jsonc` `.xml` `.yml` `.yaml` `.toml` `.ini` `.cfg` `.conf` `.properties` `.env` `.tex` `.rst` | `.svg` `.csv` |
 
-Ticked groups become the **actual default** — double-clicking such a file opens QuillPad. Two writes are needed: `HKCU\Software\Classes\.ext` gets `QuillPad.TextFile` as its default value, and Windows' `UserChoice` record is deleted. Since Windows 8 `UserChoice` wins over that default value, is hash-protected, cannot be rewritten by any program and can only be removed as a whole — that is what lets the system fall back to the default value. So **a default you picked manually will be overridden for the groups you tick**; untick anything you want to keep.
+**Those 18 types only ever appear in the "Open with" list — QuillPad never makes itself their default program**, because double-clicking them means running or rendering something, and taking them over breaks that behaviour:
+
+- `.bat` `.cmd` — the native association is `batfile` / `cmdfile` whose `shell\open\command` is `"%1" %*`, so **double-click runs the script**. Taking it over stops the script from running at all and removes context-menu verbs such as "Run as administrator".
+- `.js` `.mjs` `.cjs` — natively `JSFile` → `WScript.exe "%1" %*`, run by WSH.
+- `.sh` `.bash` `.zsh` — natively `sh_auto_file` → `git-bash.exe`, run by Git Bash.
+- `.ps1` — double-click runs the PowerShell script.
+- `.ts` — clashes with MPEG-TS video files; taking it over makes a video open in the editor.
+- `.html` `.htm` — double-click opens the page in a browser.
+- `.svg` — double-click opens the image in a browser.
+- `.csv` — double-click opens the sheet in a spreadsheet app.
+- `.py` `.php` `.rb` `.lua` — may run directly when the matching interpreter is installed.
+
+Ticked groups become the **actual default** — double-clicking such a file opens QuillPad. Only one reversible write is needed: `HKCU\Software\Classes\.ext` gets `QuillPad.TextFile` as its default value, and the previous value is backed up to `HKCU\Software\QuillPad\AssocBackup\.ext` first (restored on uninstall).
+
+**QuillPad never overrides a default program you picked yourself, and never deletes Windows' user-choice record.** Since Windows 8 there is a `UserChoice` record that wins over the default value above; it is hash-protected, cannot be rewritten by any program, and can only be removed as a whole — and once removed there is no way to rebuild it. So when a type's `UserChoice` points at another program, QuillPad **skips that type entirely** and touches no key. Such types show up as "**Protected by Windows**" in the dialog; change them in **Settings → Apps → Default apps → QuillPad**.
 
 Unticked groups are only registered as candidates in **Open with** and never touch the current default.
 
-You can change it later without reinstalling: **menu → File → File Associations…**. The dialog is filled from the registry's real state (all default / some / none), and **Apply** only writes the groups that actually differ. Its **Open Windows Default Apps…** button jumps to the system page, where **Settings → Apps → Default apps → QuillPad** also lets you flip individual types.
+You can change it later without reinstalling: **menu → File → File Associations…**. The dialog is filled from the registry's real state (all default / some / none / protected by Windows), and each group has a grey line listing the "Open with only" types. **Apply** only writes the groups that actually differ and reports honestly: "Set N / M left unchanged (K protected by Windows) / J outside the allowed list". Its **Open Windows Default Apps…** button jumps to the system page.
 
-For unattended deployment that must not touch default associations: `QuillPad-Setup-v1.0.6.exe /S /NOASSOC`.
+For unattended deployment that must not touch default associations: `QuillPad-Setup-v1.0.6.exe /S` (a silent install never takes over defaults anyway) or `/S /NOASSOC`.
 
 All of these entries live under `HKCU`, need no administrator rights, and are unregistered on uninstall — including the default associations, the capability registration (`Software\QuillPad\Capabilities` plus `RegisteredApplications`), the ProgID and the context menu. **Only entries pointing at QuillPad are removed**; a type you later reassigned to another program is left alone.
 
 Right-click any file → **Open with QuillPad** works too. Selecting several files opens only the first one (a Windows limitation for custom verbs).
+
+#### Upgrading from v1.0.6 or earlier: repairing types that were taken over
+
+v1.0.3–v1.0.6 had a serious defect: during installation or from the in-app dialog they also made QuillPad the default program for those 18 types (`.bat` `.cmd` `.js` `.sh` …) and deleted Windows' `UserChoice` record. The result: **double-clicking a script no longer runs it** and context-menu verbs such as "Run as administrator" disappear. This version never takes those types over again, but **the damage already done has to be repaired once**.
+
+**Option 1 (recommended): repair from inside the app**
+
+1. Menu → File → File Associations… → **Check and repair types taken over by older versions…** at the bottom.
+2. The button first runs a **read-only audit** and lists the types that "will be repaired" and those that "cannot be repaired automatically". Nothing in the registry is changed at this point.
+3. Only clicking **Repair** actually writes to the registry; **Cancel** does nothing at all.
+4. Afterwards the real result is shown (repaired / left unchanged / needs manual action).
+
+**Option 2: manual fallback (when the in-app repair is unavailable)**
+
+Open PowerShell **as administrator** and delete the taken-over default values one by one. Once the default value of `HKCU\Software\Classes\.ext` is gone, `HKEY_CLASSES_ROOT` falls back to the native `HKLM` association (`.cmd` goes back to `cmdfile`, restoring both double-click execution and the context-menu verbs):
+
+```powershell
+# First look at which types were set to QuillPad
+Get-ChildItem 'HKCU:\Software\Classes' -ErrorAction SilentlyContinue |
+  Where-Object { $_.PSChildName -like '.*' } |
+  ForEach-Object {
+    $v = (Get-Item $_.PSPath).GetValue('')
+    if ($v -eq 'QuillPad.TextFile') { $_.PSChildName }
+  }
+
+# Once you are happy with the list, delete them (replace .cmd .bat with what step 1 printed)
+foreach ($e in '.cmd', '.bat', '.js', '.sh') {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes\$e", $true)
+  if ($rk) { $rk.DeleteValue('', $false); $rk.Close() }
+}
+```
+
+> If you only want a preview and no changes, everything in "Check and repair…" is read-only until you click **Repair**.
 
 ## 3. Using the portable build
 
@@ -130,7 +177,7 @@ All four uninstall entry points run the same trace manifest (`build\traces.nsh`,
 - **User data**: `%APPDATA%\QuillPad` (tab session, theme, font size, recent files, window position, macros in `macros.json`, plugins and their state, IndexedDB file handles, caches at every level), `%LOCALAPPDATA%\QuillPad`, `%LOCALAPPDATA%\quillpad-updater`, `%LOCALAPPDATA%\Temp\QuillPad`, `%LOCALAPPDATA%\CrashDumps\QuillPad.exe.*.dmp`;
 - **Shortcuts**: start menu (including `卸载 QuillPad.lnk`), desktop, quick launch, and taskbar pins — both the current-user and all-users scopes;
 - **Registry**: every QuillPad uninstall entry (whatever the version, whether the key name is a GUID or a name), the `QuillPad.TextFile` ProgID, `Applications\QuillPad.exe`, the `*\shell\QuillPad` context menu, `OpenWithProgids` / `OpenWithList` slots for each extension, App Paths, Run entries, and the MuiCache and association Toast values in Explorer's cache;
-- if QuillPad is the default program for an extension, that `UserChoice` is revoked (back to “no default program”) rather than left pointing at a deleted program;
+- if QuillPad is the default program for an extension, the default value of `HKCU\Software\Classes\.ext` is put back the way it was before the takeover — using the backup written to `HKCU\Software\QuillPad\AssocBackup\.ext` — rather than left pointing at a deleted program. A `UserChoice` record is only revoked when it points at QuillPad itself; a record pointing at another program is never touched, and `UserChoiceLatest` is never touched at all;
 - finally Explorer is told to refresh association icons.
 
 Deleting only the installation directory leaves dead entries in the context menu and **Open with**, so always use one of the uninstall entry points. For icons you pinned to the taskbar manually, the uninstaller deletes the corresponding pin file; if Windows still shows it, right-click → **Unpin from taskbar**.
