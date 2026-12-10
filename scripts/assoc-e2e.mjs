@@ -10,11 +10,15 @@
  * 「注册表零变化」是**实测**出来的，不是推断出来的。
  *
  * 用法：
- *   node scripts/assoc-e2e.mjs --phase pre      # 只读体检 + dryRun + 白名单负向 + 取消路径
+ *   node scripts/assoc-e2e.mjs --phase pre      # 只读 + 机器状态无关的不变量 + 白名单负向 + 取消路径
  *   node scripts/assoc-e2e.mjs --phase fakeuc   # 伪造 UserChoice 场景（needsManual / 去设置链接）
  *   node scripts/assoc-e2e.mjs --phase repair   # 真修复（用户授权）+ 逐字段断言
  *   node scripts/assoc-e2e.mjs --phase unknown --baseline <baseline.json>
  *                                               # 受控复现 becomesUnknown（样本需先手工造好）
+ *
+ * `--phase pre` **刻意不硬编码「机器处于被旧版本接管状态」** —— 那种断言在已修复的
+ * 机器上会永久红，一个永远红的测试会被学会忽略。「被接管态」的覆盖交给
+ * `--phase unknown`（受控样本、净变化为零、可重复）与 `--phase repair`。
  *
  * `--phase unknown` 的样本由调用方手工写入（只写 HKCU\Software\Classes\.ext 的默认值
  * = QuillPad.TextFile，且只挑「HKLM 无原生默认值」的类型），因此本阶段只负责验证与
@@ -147,13 +151,22 @@ const ipc = (win, method, ...args) =>
 
 /* ------------------------------------------------------------------ 阶段 */
 
-/** 阶段 pre：全程只读，断言注册表零变化。 */
+/**
+ * 阶段 pre：**全程只读 + 只断言与机器状态无关的不变量**。
+ *
+ * 设计约束（team-lead 裁定）：本阶段**绝不能**硬编码「机器处于被旧版本接管状态」。
+ * 原因：这类断言在已修复的机器上会**永久红**，一个永远红的测试会被学会忽略。
+ * 「被接管态」的覆盖全部交给 `--phase unknown`（受控样本、净变化为零、可重复）
+ * 与 `--phase repair`（用户授权的真修复）。
+ *
+ * 因此这里只保留：负向 / 白名单 / 取消路径 / 注册表零变化 / **关系型不变量**
+ * （集合包含、互斥、划分、双向口径一致 —— 空集对空集也算一致）。
+ * 不做「先探测机器状态再跳过」：每个分支都断言真实的不变量。
+ */
 async function phasePre() {
   const s0 = await snap('pre-0');
-
-  check('pre.0 初始状态：.cmd/.bat/.js/.sh 的 HKCU 默认值已被旧版本接管',
-    ['.cmd', '.bat', '.js', '.sh'].every((e) => s0.exts[e].hkcuDef === PROGID),
-    ['.cmd', '.bat', '.js', '.sh'].map((e) => `${e}=${s0.exts[e].hkcuDef}`).join(' '));
+  check('pre.0 基线快照覆盖 50 个扩展名（guard 工作正常）',
+    Object.keys(s0.exts || {}).length === 50, `${Object.keys(s0.exts || {}).length} 个扩展名`);
 
   const { app, win } = await launch();
   try {
@@ -163,42 +176,56 @@ async function phasePre() {
     const hijacked = audit.hijacked || [];
     const auditManual = audit.needsManual || [];
     const auditUnknown = audit.becomesUnknown || [];
-    check('pre.1 audit.hijacked 含 .cmd/.bat/.js/.sh',
-      ['.cmd', '.bat', '.js', '.sh'].every((e) => hijacked.includes(e)),
-      `hijacked(${hijacked.length}) = ${hijacked.join(' ')}`);
-    check('pre.1 audit.items 共 50 条', (audit.items || []).length === 50, `${(audit.items || []).length} 条`);
+    const items = audit.items || [];
+    check('pre.1 audit.items 共 50 条', items.length === 50, `${items.length} 条`);
     // 口径裁定（team-lead）：needsManual 只保留「UserChoice 指向我们自己」这一种真正
     // 无法自动修复的情况；「HKLM 无原生默认值」的那 9 个类型改为 becomesUnknown ——
     // 删掉 QuillPad 写的 HKCU 默认值就是恢复它们的系统原生状态，必须照修。
+    // 这是**不变量**：集合为空时 vacuously 通过，非空时每一项都必须有我方 UserChoice。
     check('pre.1 audit.needsManual 只含「UserChoice 指向 QuillPad」的类型',
-      auditManual.every((e) => (audit.items || []).some((i) => i.ext === e && i.userChoice === PROGID)),
+      auditManual.every((e) => items.some((i) => i.ext === e && i.userChoice === PROGID)),
       `needsManual(${auditManual.length}) = ${auditManual.join(' ') || '(空)'}`);
-    check('pre.1 audit.becomesUnknown 非空（HKLM 无原生默认值的类型：修完后没有默认程序 = 系统原生状态）',
-      auditUnknown.length > 0, `becomesUnknown(${auditUnknown.length}) = ${auditUnknown.join(' ')}`);
+    // 关系型不变量：becomesUnknown 只能出现在被接管的类型里（与机器状态无关）。
+    check('pre.1 audit.becomesUnknown ⊆ audit.hijacked（只有被接管的类型才可能「修完无默认程序」）',
+      auditUnknown.every((e) => hijacked.includes(e)),
+      `becomesUnknown=[${auditUnknown.join(' ') || '(空)'}] · hijacked=[${hijacked.join(' ') || '(空)'}]`);
     const s1 = await snap('pre-1');
     check('pre.1 audit 之后注册表零变化', sameRegistry(s0, s1), diffFields(s0, s1).join(' | ') || '逐字段相同');
 
     /* ---- 2. qp:assoc-repair dryRun ---- */
     const dry = await ipc(win, 'assocRepair', { dryRun: true });
     check('pre.2 dryRun 返回 ok 且 dryRun=true', dry.ok === true && dry.dryRun === true, JSON.stringify({ ok: dry.ok, dryRun: dry.dryRun, code: dry.code }));
-    check('pre.2 dryRun.repaired 含 .cmd/.bat/.js/.sh',
-      ['.cmd', '.bat', '.js', '.sh'].every((e) => (dry.repaired || []).includes(e)),
-      `repaired(${(dry.repaired || []).length}) = ${(dry.repaired || []).join(' ')}`);
-    check('pre.2 dryRun.skipped 含 .ts（非我方 UserChoice → 整条跳过）',
-      (dry.skipped || []).includes('.ts'), `skipped = ${(dry.skipped || []).join(' ')}`);
+    const dryRepaired = dry.repaired || [];
+    const drySkipped = dry.skipped || [];
+    const dryManual = dry.needsManual || [];
+    const dryUnknown = dry.becomesUnknown || [];
+    // 关系型不变量 ①：三个返回集合必须构成 openwith-only 全集的一个**划分**（不重不漏）。
+    // openwith-only 的成员由 audit.items[].kind 决定，与机器状态无关。
+    const openWithOnly = items.filter((i) => i.kind === 'openwith').map((i) => i.ext).sort();
+    const union = [...new Set([...dryRepaired, ...drySkipped, ...dryManual])].sort();
+    const overlap = [...dryRepaired, ...drySkipped, ...dryManual].filter(
+      (e, i, arr) => arr.indexOf(e) !== i,
+    );
+    check('pre.2 dryRun 的 repaired / skipped / needsManual 互斥且覆盖全部 openwith-only（划分不变量）',
+      overlap.length === 0 && JSON.stringify(union) === JSON.stringify(openWithOnly),
+      `openwith-only ${openWithOnly.length} 个 · 并集 ${union.length} 个 · 重叠 ${overlap.length} 个`);
+    // 关系型不变量 ②：repair 只修 audit 说「被接管」的类型，且 becomesUnknown ⊆ repaired。
+    check('pre.2 dryRun.repaired ⊆ audit.hijacked（repair 绝不碰 audit 没判为被接管的类型）',
+      dryRepaired.every((e) => hijacked.includes(e)),
+      `repaired=[${dryRepaired.join(' ') || '(空)'}] · hijacked=[${hijacked.join(' ') || '(空)'}]`);
+    check('pre.2 dryRun.becomesUnknown ⊆ dryRun.repaired（只有真被修的类型才可能「修完无默认程序」）',
+      dryUnknown.every((e) => dryRepaired.includes(e)),
+      `becomesUnknown=[${dryUnknown.join(' ') || '(空)'}] · repaired=[${dryRepaired.join(' ') || '(空)'}]`);
     // 口径必须**双向**一致：audit 说「要手动」的，repair 绝不能自动修；反过来
     // repair 判定为「要手动」的，audit 也必须同样判定 —— 只查单向会漏掉
-    // 「audit 少报 / repair 多报」这一类漂移。
+    // 「audit 少报 / repair 多报」这一类漂移。空集对空集也算一致。
     check('pre.2 repair.needsManual 与 audit.needsManual 口径一致（两端必须完全相同，且 audit 说要手动的 repair 绝不自动修）',
-      JSON.stringify([...auditManual].sort()) === JSON.stringify([...(dry.needsManual || [])].sort()) &&
-        !auditManual.some((e) => (dry.repaired || []).includes(e)),
-      `audit.needsManual=[${auditManual.join(' ') || '(空)'}] · repair.needsManual=[${(dry.needsManual || []).join(' ') || '(空)'}] · repair.repaired=[${(dry.repaired || []).join(' ') || '(空)'}]`);
+      JSON.stringify([...auditManual].sort()) === JSON.stringify([...dryManual].sort()) &&
+        !auditManual.some((e) => dryRepaired.includes(e)),
+      `audit.needsManual=[${auditManual.join(' ') || '(空)'}] · repair.needsManual=[${dryManual.join(' ') || '(空)'}] · repair.repaired=[${dryRepaired.join(' ') || '(空)'}]`);
     check('pre.2 repair.becomesUnknown 与 audit.becomesUnknown 口径一致（两端必须完全相同）',
-      JSON.stringify([...(dry.becomesUnknown || [])].sort()) === JSON.stringify([...auditUnknown].sort()),
-      `audit=[${auditUnknown.join(' ')}] · repair=[${(dry.becomesUnknown || []).join(' ') || '(空)'}]`);
-    check('pre.2 dryRun.repaired 不含 .ts（确认框「将被修复」列表与实际一致）',
-      !(dry.repaired || []).includes('.ts') && hijacked.includes('.ts'),
-      `audit.hijacked 含 .ts=${hijacked.includes('.ts')} · repair.repaired 含 .ts=${(dry.repaired || []).includes('.ts')}`);
+      JSON.stringify([...dryUnknown].sort()) === JSON.stringify([...auditUnknown].sort()),
+      `audit=[${auditUnknown.join(' ') || '(空)'}] · repair=[${dryUnknown.join(' ') || '(空)'}]`);
     const s2 = await snap('pre-2');
     check('pre.2 dryRun 之后注册表零变化', sameRegistry(s0, s2), diffFields(s0, s2).join(' | ') || '逐字段相同');
     const cmp2 = await guardCompare('pre-0', 'pre-2', false);
@@ -218,9 +245,12 @@ async function phasePre() {
       ts.ok === false && ts.code === 'ENOTALLOWED' && (ts.dropped || []).includes('.ts') && !(ts.skipped || []).includes('.ts'),
       JSON.stringify({ ok: ts.ok, code: ts.code, dropped: ts.dropped, skipped: ts.skipped }));
     const s4 = await snap('pre-4');
-    check('pre.4 .ts 的 UserChoice 原样保留（QuarkHTM.ts）',
-      s4.exts['.ts'].userChoiceProgId === s0.exts['.ts'].userChoiceProgId && s4.exts['.ts'].userChoiceExists === true,
-      `userChoice=${s4.exts['.ts'].userChoiceProgId} exists=${s4.exts['.ts'].userChoiceExists}`);
+    // 只断言「零改动」，不断言 .ts 当前**有没有** UserChoice —— 后者是机器状态。
+    check('pre.4 .ts 的 UserChoice / UserChoiceLatest 零改动（无论本机原本有没有）',
+      s4.exts['.ts'].userChoiceProgId === s0.exts['.ts'].userChoiceProgId &&
+        s4.exts['.ts'].userChoiceExists === s0.exts['.ts'].userChoiceExists &&
+        s4.exts['.ts'].userChoiceLatestExists === s0.exts['.ts'].userChoiceLatestExists,
+      `uc=${JSON.stringify(s4.exts['.ts'].userChoiceProgId)} exists=${s4.exts['.ts'].userChoiceExists} ucl=${s4.exts['.ts'].userChoiceLatestExists}`);
     check('pre.4 之后注册表零变化', sameRegistry(s0, s4), diffFields(s0, s4).join(' | ') || '逐字段相同');
 
     /* ---- 5. 混合清单：.exe/.foo + 一个合法类型 ----
@@ -238,21 +268,48 @@ async function phasePre() {
     const s5 = await snap('pre-5');
     check('pre.5 之后注册表零变化', sameRegistry(s0, s5), diffFields(s0, s5).join(' | ') || '逐字段相同');
 
-    /* ---- 6. 应用内对话框：取消路径 ---- */
+    /* ---- 6. 应用内对话框：取消路径 ----
+     * 应用会按 audit 结果弹**两种**框之一，两种都必须验：
+     *   A) 没有发现被接管的类型 → 「没有发现」信息框，且必须与 audit 结果一致；
+     *   B) 有发现 → 确认框，「将被修复」清单必须等于 dryRun.repaired（不 over-promise）。
+     * 分支条件取自**应用自己的行为**，随后与 audit 结果交叉校验 —— 两个分支都在
+     * 断言真实不变量，不是「跳过」。 */
     await win.evaluate(() => window.quillpad.run('file.associations'));
     await win.waitForSelector('[data-assoc-repair]', { timeout: 20000 });
     const repairBtnText = await win.locator('[data-assoc-repair]').innerText();
     check('pre.6 对话框里有「检查并修复被旧版本接管的类型…」入口', /检查并修复/.test(repairBtnText), repairBtnText);
     await win.click('[data-assoc-repair]');
     await win.waitForFunction(() => document.querySelectorAll('.modal-backdrop').length >= 2, null, { timeout: 30000 });
-    const focusLabel = await win.evaluate(() => document.activeElement && document.activeElement.textContent);
-    check('pre.6 确认框默认焦点在「取消」', /取消/.test(String(focusLabel)), `activeElement=${JSON.stringify(focusLabel)}`);
-    const confirmText = await win.evaluate(() => {
+    const modalInfo = await win.evaluate(() => {
       const b = document.querySelectorAll('.modal-backdrop');
-      return b[b.length - 1].innerText;
+      const m = b[b.length - 1];
+      return {
+        text: m.innerText,
+        // 「将被修复：」那一段的 <code>（dialogs.js 里是同一段 <p> 里的 <code>）。
+        willRepair: [...m.querySelectorAll('.modal__body > p')]
+          .filter((p) => p.textContent.includes('将被修复'))
+          .map((p) => (p.querySelector('code') ? p.querySelector('code').textContent.trim() : ''))[0] || '',
+        actionCount: m.querySelectorAll('[data-action-index]').length,
+        focus: document.activeElement && document.activeElement.textContent,
+      };
     });
-    check('pre.6 确认框列出将被修复的类型（含 .cmd）', /\.cmd/.test(confirmText), confirmText.replace(/\s+/g, ' ').slice(0, 260));
-    // 点「取消」：确认框 actions[0]
+    const nothingFound = /没有发现被旧版本接管的类型/.test(modalInfo.text);
+    check('pre.6 弹出的是「没有发现」还是确认框，与 audit 结果一致（两个分支都验）',
+      nothingFound === (hijacked.length === 0 && auditManual.length === 0),
+      `弹的是「没有发现」=${nothingFound} · audit.hijacked=${hijacked.length} · audit.needsManual=${auditManual.length}`);
+    if (nothingFound) {
+      check('pre.6 「没有发现」信息框只有一个「关闭」动作',
+        modalInfo.actionCount === 1, `动作数 ${modalInfo.actionCount}`);
+    } else {
+      check('pre.6 确认框默认焦点在「取消」', /取消/.test(String(modalInfo.focus)), `activeElement=${JSON.stringify(modalInfo.focus)}`);
+      // 列表为空时 dialogs.js 渲染占位符 `-`（`willRepair.join(' ') || '-'`）。
+      const shownRaw = modalInfo.willRepair.trim();
+      const shown = shownRaw === '-' ? [] : shownRaw.split(/\s+/).filter(Boolean).sort();
+      check('pre.6 确认框「将被修复」清单 = dryRun.repaired（不 over-promise，与机器状态无关）',
+        JSON.stringify(shown) === JSON.stringify([...dryRepaired].sort()),
+        `框内=[${shownRaw || '(缺)'}] · dryRun.repaired=[${dryRepaired.join(' ') || '(空)'}]`);
+    }
+    // 点第一个动作（「取消」/「关闭」）：绝不能出现「修复结果」框
     await win.evaluate(() => {
       const b = document.querySelectorAll('.modal-backdrop');
       b[b.length - 1].querySelector('[data-action-index="0"]').click();

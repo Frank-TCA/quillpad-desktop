@@ -479,6 +479,66 @@ function blankFunctions(ps) {
   return ps.replace(/function\s+[\w-]+\([\s\S]*?\n\}\n/g, (m) => ' '.repeat(m.length));
 }
 
+/**
+ * 抹掉 JS 源码里的块注释与行注释。
+ *
+ * 断言只应该盯**代码**里的关键字；注释里出现同名 token（例如 JSDoc 里解释
+ * `becomesUnknown` 的语义）不该让断言误判。`[^:]` 前缀保护 `http://` 之类。
+ * @param {string} src
+ * @return {string}
+ */
+function stripJsComments(src) {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"`\\])\/\/[^\n]*/g, '$1');
+}
+
+/**
+ * 取 `const|let|var NAME = <表达式>;` 的**初始化表达式**（不含 `const NAME =`）。
+ *
+ * 按括号深度找语句结尾，因此容忍换行、嵌套括号、模板串 —— 只锁「这个名字被
+ * 赋了什么」，不锁空格 / 括号 / 操作数顺序。
+ * @param {string} src
+ * @param {string} name
+ * @return {string|null} 找不到返回 null
+ */
+function cjsInitExpr(src, name) {
+  const m = new RegExp(`(?:const|let|var)\\s+${name}\\s*=`).exec(src);
+  if (!m) return null;
+  const from = m.index + m[0].length;
+  let depth = 0;
+  let quote = '';
+  for (let i = from; i < src.length; i += 1) {
+    const c = src[i];
+    if (quote) {
+      if (c === '\\') { i += 1; continue; }
+      if (c === quote) quote = '';
+      continue;
+    }
+    if (c === "'" || c === '"' || c === '`') { quote = c; continue; }
+    if (c === '(' || c === '[' || c === '{') { depth += 1; continue; }
+    if (c === ')' || c === ']' || c === '}') { depth -= 1; continue; }
+    if (c === ';' && depth === 0) return src.slice(from, i).trim();
+  }
+  return src.slice(from).trim();
+}
+
+/**
+ * 取 `needle` 之前**最近的一条** `if (...)` 条件（从 `if (` 到 needle 之前的全部文本）。
+ *
+ * 用来判断「某个数组追加点被什么条件保护着」，但不锁条件里的空格 / 括号 / 顺序 ——
+ * 要件是否齐备由调用方的正则自己判。
+ * @param {string} src
+ * @param {string} needle
+ * @return {string|null}
+ */
+function psGuardBefore(src, needle) {
+  const at = src.indexOf(needle);
+  if (at < 0) return null;
+  const ifAt = src.lastIndexOf('if (', at);
+  return ifAt < 0 ? null : src.slice(ifAt, at);
+}
+
 const applyHandler = handlerSrc('qp:assoc-apply');
 const applyPs = psScriptOf(applyHandler);
 const auditHandler = handlerSrc('qp:assoc-audit');
@@ -816,52 +876,89 @@ const desktopJsSrc = readFileSync(join(ROOT, 'src', 'core', 'desktop.js'), 'utf8
 // 「没有任何关联」就是它们的系统原生状态，**必须照修**；needsManual 只保留
 // 「UserChoice 指向我们自己」这一种真正无法自动修复的情况。
 //
-// e2e（assoc-e2e.mjs --phase pre）里的口径断言依赖**本机注册表状态** —— 机器一旦
-// 被修过就没有样本可验。所以这里再钉一层纯静态断言：只要有人把 needsManual 改回
-// 「无备份且 HKLM 无默认值」之类的旧口径，无论机器处于什么状态都会红。
+// e2e（assoc-e2e.mjs）里的口径断言依赖**本机注册表状态** —— 机器一旦被修过就没有
+// 样本可验。所以这里再钉一层纯静态断言：只要有人把 needsManual 改回「无备份且 HKLM
+// 无默认值」之类的旧口径，无论机器处于什么状态都会红。
+//
+// **写法约定（去脆弱性）**：这一节只做「语义 / 要件齐备性」检查，**不锁**空格、括号、
+// 操作数顺序、简写 vs 显式写法、变量名之外的任何排版。行为不变的重构（换顺序、加括号、
+// 提取中间变量）必须不会让它们变红 —— 否则误报几次之后维护者就会学会忽略这个闸门。
+// 代价：把判定式整体提取成另一个函数时需要同步更新这里（已在报告里记为已知缺口）。
 {
-  const auditJs = auditHandler || '';
+  const auditJs = stripJsComments(auditHandler || '');
   const repairJs = repairHandler || '';
   const repairBody = repairPs || '';
 
-  // needsManual 的判定式：必须且只能是 `hijacked && userChoice === ASSOC_PROGID`。
-  const manualLine = /const needsManual = ([^\n;]+);/.exec(auditJs);
-  const manualExpr = manualLine ? manualLine[1].trim() : '';
+  const manualExpr = cjsInitExpr(auditJs, 'needsManual');
+  const unknownExpr = cjsInitExpr(auditJs, 'becomesUnknown');
+  const flat = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+  // ---- needsManual：语义锁 ----
+  // 「只有一种情况」= 必须同时引用 hijacked 与 userChoice / ASSOC_PROGID，
+  // 且**没有或分支**（`||`）—— 一旦出现 `||` 就说明还有第二种情况。
   check(
-    'S17 audit 的 needsManual 只在「UserChoice 指向我们自己」时为真（唯一一种无法自动修复的情况）',
-    manualExpr === 'hijacked && userChoice === ASSOC_PROGID',
-    manualExpr ? `判定式: ${manualExpr}` : '!!! 未找到 const needsManual = …',
+    'S17 audit 的 needsManual 判定同时引用 hijacked 与 userChoice / ASSOC_PROGID（语义锁，不锁排版）',
+    !!manualExpr &&
+      /\bhijacked\b/.test(manualExpr) &&
+      /\buserChoice\b/.test(manualExpr) &&
+      /\bASSOC_PROGID\b/.test(manualExpr),
+    manualExpr ? `判定式: ${flat(manualExpr)}` : '!!! 未找到 const needsManual = …',
+  );
+  check(
+    'S17 audit 的 needsManual 判定不含或分支（||）——「只有一种情况」的真实含义就是没有第二种',
+    !!manualExpr && !/\|\|/.test(manualExpr),
+    manualExpr ? `判定式: ${flat(manualExpr)}` : '!!! 未找到判定式',
   );
   check(
     'S17 audit 的 needsManual 判定不依赖备份 / HKLM 默认值（旧口径会把 9 个原生类型误判成「无法自动修复」）',
-    !/hasBackup|hasHklmDefault|hasPrevDefault|prevDefault/.test(manualExpr),
-    manualExpr ? `判定式: ${manualExpr}` : '!!! 未找到判定式',
+    !!manualExpr && !/hasBackup|hasHklmDefault|hasPrevDefault|prevDefault/.test(manualExpr),
+    manualExpr ? `判定式: ${flat(manualExpr)}` : '!!! 未找到判定式',
   );
 
-  // becomesUnknown：audit 与 repair 都必须返回，且判定同构。
+  // ---- becomesUnknown：返回点 + 要件齐备性（顺序无关） ----
+  const unknownReturns = (auditJs.match(/becomesUnknown\s*[:,]/g) || []).length;
   check(
-    'S17 audit 逐项与顶层都返回 becomesUnknown',
-    /^\s*becomesUnknown,$/m.test(auditJs) &&
-      /becomesUnknown: items\.filter\(\(i\) => i\.becomesUnknown\)/.test(auditJs),
-    '',
+    'S17 audit 逐项与顶层都返回 becomesUnknown（容忍简写 `becomesUnknown,` 与显式 `becomesUnknown: …`）',
+    unknownReturns >= 2,
+    `becomesUnknown 返回点 ${unknownReturns} 处（需 ≥2：逐项 + 顶层）`,
   );
+  // 四个必须齐备的要素。**顺序无关**：只要都出现在判定式里即可。
+  const unknownFactors = [
+    ['hijacked（被接管）', /\bhijacked\b/],
+    ['userChoice（无用户选择）', /\buserChoice\b/],
+    ['HKLM 原生默认值（hasHklmDefault / hasLmDef）', /hasHklmDefault|hklmDefault|hasLmDef/],
+    ['修复后 HKCU 侧取值（prevDefault / afterValue / hasPrevDefault）', /prevDefault|afterValue|hasPrevDefault/],
+  ];
+  const missing = unknownFactors.filter(([, re]) => !re.test(unknownExpr || '')).map(([n]) => n);
   check(
-    'S17 audit 的 becomesUnknown 判定：hijacked ∧ 无 UserChoice ∧ HKLM 无默认值 ∧ 修复后 HKCU 侧无值',
-    /const becomesUnknown =[\s\S]{0,200}?hijacked\s*&&[\s\S]{0,80}?userChoice === ''[\s\S]{0,80}?!it\.hasHklmDefault/.test(
-      auditJs,
-    ),
-    '',
+    'S17 audit 的 becomesUnknown 判定四要素齐备（hijacked ∧ userChoice ∧ HKLM 无默认值 ∧ 修复后取值；顺序无关）',
+    !!unknownExpr && missing.length === 0,
+    unknownExpr
+      ? `判定式: ${flat(unknownExpr)} · 缺失要素: ${missing.join(' / ') || '无'}`
+      : '!!! 未找到 const becomesUnknown = …',
   );
+
+  // ---- repair 侧 ----
+  const manualAppends = (repairBody.match(/\$needsManual \+= \$e/g) || []).length;
+  const manualGuard = psGuardBefore(repairBody, '$needsManual += $e');
   check(
-    'S17 repair 的 PS 侧 needsManual 只在 UserChoice 指向本产品时追加',
-    /\$uc -eq \$progId\) \{[\s\S]{0,400}?\$needsManual \+= \$e/.test(repairBody) &&
-      (repairBody.match(/\$needsManual \+= \$e/g) || []).length === 1,
-    `needsManual 追加点 ${(repairBody.match(/\$needsManual \+= \$e/g) || []).length} 处`,
+    'S17 repair 的 PS 侧 needsManual 追加点恰好 1 处，且保护条件引用 $uc 与 $progId',
+    manualAppends === 1 && !!manualGuard && /\$uc\b/.test(manualGuard) && /\$progId\b/.test(manualGuard),
+    `追加点 ${manualAppends} 处 · 保护条件: ${flat(manualGuard) || '(缺)'}`,
   );
+  const unknownGuard = psGuardBefore(repairBody, '$becomesUnknown += $e');
+  const psFactors = [
+    ['$hasLmDef', /\$hasLmDef\b/],
+    ['$afterHasValue', /\$afterHasValue\b/],
+    ['$afterValue', /\$afterValue\b/],
+  ];
+  const psMissing = psFactors.filter(([, re]) => !re.test(unknownGuard || '')).map(([n]) => n);
   check(
-    'S17 repair 的 becomesUnknown 判定与 audit 同构（HKLM 无默认值 ∧ 修复后无值 / 空串）',
-    /\(-not \$hasLmDef\) -and \(\(-not \$afterHasValue\) -or \(\$afterValue -eq ''\)\)/.test(repairBody),
-    '',
+    'S17 repair 的 becomesUnknown 判定三要素齐备（$hasLmDef ∧ $afterHasValue ∧ $afterValue；顺序无关）',
+    !!unknownGuard && psMissing.length === 0,
+    unknownGuard
+      ? `保护条件: ${flat(unknownGuard)} · 缺失要素: ${psMissing.join(' / ') || '无'}`
+      : '!!! 未找到 $becomesUnknown += $e 之前的 if 条件',
   );
   check(
     'S17 repair 的 JS 侧回传 becomesUnknown',
